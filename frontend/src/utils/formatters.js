@@ -1,4 +1,13 @@
-export const formatCurrency = (val) => {
+let privacyMaskEnabled = false;
+
+export const setGlobalPrivacyMask = (enabled) => {
+  privacyMaskEnabled = Boolean(enabled);
+};
+
+export const formatCurrency = (val, forceShow = false) => {
+  if (privacyMaskEnabled && !forceShow) {
+    return 'R$ •••••';
+  }
   const number = Number(val) || 0;
   return new Intl.NumberFormat('pt-BR', {
     style: 'currency',
@@ -12,6 +21,13 @@ export const formatDateBR = (dateStr) => {
   if (!dateStr) return '';
   const [year, month, day] = dateStr.split('-');
   return `${day}/${month}/${year}`;
+};
+
+export const formatShortDateBR = (dateStr) => {
+  if (!dateStr) return '';
+  const parts = dateStr.split('-');
+  if (parts.length < 3) return dateStr;
+  return `${parts[2]}/${parts[1]}`;
 };
 
 export const formatMonthLabel = (monthStr) => {

@@ -1,15 +1,39 @@
-# 💰 FinFlow • Controle Financeiro Pessoal Local
+# 💰 FinFlow • Controle Financeiro Pessoal Inteligente (Local-First)
 
-Um sistema completo, moderno e minimalista de **Controle Financeiro Pessoal**, projetado com uma interface *slim, smooth* (Tailwind CSS + React), gráficos interativos (Recharts), persistência em **SQLite local** (`financeiro.db`) e um **Módulo de Estimativas de Inflação e Custo de Vida Futuro**.
+Um sistema completo, moderno e focado em **Gestão Financeira Pessoal**, projetado com estética **Editorial & Swiss Ledger** (Tailwind CSS + React, tipografia *Newsreader* + *Plus Jakarta Sans* + *JetBrains Mono*), gráficos interativos (Recharts), persistência 100% local em **SQLite** (`backend/financeiro.db`), **Motor Inteligente de Similaridade & Categorização Automática de Extratos**, **Gestão Interativa de Custos/Receitas Recorrentes** e **Simuladores de Inflação e Reserva de Emergência**.
+
+---
+
+## ✨ Principais Funcionalidades
+
+### 1. 🧠 Motor de Similaridade e Auto-Categorização de Extratos (OFX / CSV)
+- **Normalização Bancária Brasileira:** Remove automaticamente ruídos de extratos (datas `DD/MM`, códigos NSU/DOC, dígitos de cartão `*1234`, prefixos `PIX ENVIADO`, `COMPRA CARTAO DEBITO`, `PAG*`, `MP*`, etc.) e acentuação.
+- **Pipeline de Classificação em 4 Camadas:**
+  1. **Regras Determinísticas Aprendidas (`RULE`):** Regras salvas pelo usuário ou aprendidas automaticamente ao categorizar lançamentos.
+  2. **Similaridade Histórica Híbrida (`SIMILARITY`):** Compara novas descrições com todo o histórico categorizado usando *Jaccard Token Overlap*, *SequenceMatcher* e proximidade de valor.
+  3. **Dicionário Semântico Nacional (`KEYWORD`):** Reconhece estabelecimentos, farmácias, mercados, apps de transporte, entregas e serviços recorrentes.
+  4. **Agrupamento por Similaridade em Lote (`similarity_group_id`):** Na pré-visualização da importação, agrupa lançamentos parecidos entre si e permite categorizar todos com **1 clique**.
+- **Aprendizado Ativo (Feedback Loop):** Ao alterar a categoria de uma transação na tabela, o FinFlow detecta automaticamente se existem outros lançamentos similares e oferece atualizar todos + memorizar a regra para os próximos extratos.
+
+### 2. 🔁 Gestão Clara e Interativa de Custos e Receitas Recorrentes
+- **Criador Interativo com Templates e Preview Natural:** Permite cadastrar facilmente compromissos como *"R$ 100 todo dia 15 para minha namorada comprar maquiagem (PIX)"*, aluguel, assinaturas, parcelamentos ou salário fixo.
+- **Agenda Cronológica, Calendário Mensal e Visão Anualizada (12x):** Acompanhe vencimentos por status (*Pago*, *Vence em breve*, *Atrasado*, *Pulado*), alterne entre impacto mensal e anualizado, confirme pagamentos em 1 clique ou pule meses específicos sem apagar a regra.
+- **Conciliação Automática na Importação:** Ao importar um extrato OFX/CSV, o sistema cruza data, valor e palavras-chave com as recorrências previstas no mês, vinculando o lançamento (`recurring_id`) sem duplicar o gasto no orçamento.
+- **Detector de Candidatos Recorrentes:** Analisa o histórico de transações para sugerir gastos que se repetem mensalmente.
+
+### 3. 📊 Métricas de Gestão Pessoal & Estética "Editorial & Swiss Ledger"
+- **Safe-to-Spend (*Livre para Gastar no Mês*):** Mostra o valor real disponível descontando não apenas os gastos já realizados, mas também os compromissos recorrentes pendentes até o fim do mês.
+- **Termômetro 50 / 30 / 20:** Distribuição automática da renda entre *Essenciais (50%)*, *Estilo de Vida (30%)* e *Poupança (20%)* com régua de referência visual.
+- **Variação Mensal (Deltas MoM):** Comparação percentual automática de receitas e despesas contra o mês anterior.
+- **Navegação Desktop Sidebar + Masthead Editorial + Modo Privacidade (`R$ •••••`):** Layout responsivo com temas em papel arquival (Claro) e carbono/obsidiana (Escuro), bordas arquiteturais `1px`, números tabulares (`tabular-nums`), marcadores dinâmicos por categoria (`<CategoryDot />` e `<CategoryMark />`) e notificações não-bloqueantes (`ToastProvider`).
 
 ---
 
 ## 🛠️ Stack Tecnológico
 
-* **Banco de Dados:** SQLite (`backend/financeiro.db`) com Foreign Keys e relacionamentos.
-* **Backend:** Python 3.12 + FastAPI + SQLAlchemy + Pydantic v2.
+* **Banco de Dados:** SQLite (`backend/financeiro.db`) com migração automática e não-destrutiva na inicialização.
+* **Backend:** Python 3.12 + FastAPI + SQLAlchemy 2 + Pydantic v2.
 * **Frontend:** React 18 + Vite + Tailwind CSS + Recharts + Lucide Icons.
-* **Design System:** Suporte total a **Dark Mode / Light Mode**, tipografia Inter, transições suaves e espaçamento generoso (*whitespace*).
 
 ---
 
@@ -19,42 +43,54 @@ Um sistema completo, moderno e minimalista de **Controle Financeiro Pessoal**, p
 controle_financeiro/
 ├── backend/
 │   ├── app/
-│   │   ├── __init__.py
-│   │   ├── main.py              # Inicialização FastAPI, CORS e Lifespan
-│   │   ├── database.py          # Conexão SQLite e SessionLocal
-│   │   ├── models.py            # Modelos Category e Transaction
-│   │   ├── schemas.py           # Validações Pydantic (CRUD, Projeções)
-│   │   ├── crud.py              # Consultas, agregações e projeção de inflação
-│   │   ├── seed.py              # População inicial de categorias e transações
+│   │   ├── main.py                  # Inicialização FastAPI, CORS, Lifespan e migrações
+│   │   ├── database.py              # Conexão SQLite e ensure_schema_migrations()
+│   │   ├── models.py                # Category, Transaction, CategorizationRule, RecurringItem, RecurringSkip, CategoryBudget
+│   │   ├── schemas.py               # Schemas Pydantic v2
+│   │   ├── crud.py                  # Consultas, Safe-to-Spend, 50/30/20, inflação e reserva
+│   │   ├── seed.py                  # Categorias padrão
+│   │   ├── services/
+│   │   │   ├── categorizer.py       # Motor de similaridade híbrida, limpeza BR e regras
+│   │   │   ├── recurrences.py       # Motor de recorrências, conciliação e detecção de candidatos
+│   │   │   └── statement_parser.py  # Parser OFX/CSV integrado com similaridade e recorrências
 │   │   └── routers/
-│   │       ├── __init__.py
-│   │       ├── dashboard.py     # Endpoint /api/dashboard/overview
-│   │       ├── transactions.py  # CRUD /api/transactions
-│   │       ├── categories.py    # CRUD /api/categories
-│   │       └── projections.py   # Simulações /api/projections/inflation
-│   ├── financeiro.db            # Banco SQLite local
+│   │       ├── dashboard.py         # /api/dashboard/overview
+│   │       ├── transactions.py      # /api/transactions (filtros, bulk-delete, aprendizado)
+│   │       ├── categories.py        # /api/categories
+│   │       ├── categorization.py    # /api/categorization (rules, suggest, similar-existing, apply-bulk)
+│   │       ├── recurrences.py       # /api/recurrences (CRUD, month-overview, confirm, skip, candidates)
+│   │       ├── import_statements.py # /api/import (preview e confirm com aprendizado)
+│   │       ├── budgets.py           # /api/budgets (com comprometimento recorrente)
+│   │       ├── projections.py       # /api/projections/inflation
+│   │       └── emergency_fund.py    # /api/emergency-fund/overview
+│   ├── tests/
+│   │   └── test_finflow_v2.py       # Suíte de testes unitários e de integração
+│   ├── financeiro.db                # Banco SQLite local
 │   └── requirements.txt
 ├── frontend/
 │   ├── src/
 │   │   ├── components/
-│   │   │   ├── Navbar.jsx           # Navegação em abas, seletor de mês e Dark Mode
-│   │   │   ├── SummaryCards.jsx     # Cards de Saldo, Receitas detalhadas, Despesas
-│   │   │   ├── ChartsSection.jsx    # Gráfico Donut de Categorias e Evolução Mensal
-│   │   │   ├── TransactionsView.jsx # Tabela com filtros, busca e badges
-│   │   │   ├── TransactionModal.jsx # Modal de criação/edição de transações
-│   │   │   ├── CategoriesView.jsx   # Gestão de categorias com badge Essencial
-│   │   │   └── InflationModule.jsx  # Simulador interativo de projeção de inflação
+│   │   │   ├── Navbar.jsx               # Sidebar colapsável + Topbar + Modo Privacidade
+│   │   │   ├── ToastProvider.jsx        # Sistema global de Toasts e Modal de Confirmação
+│   │   │   ├── SummaryCards.jsx         # Safe-to-Spend, Deltas MoM, Termômetro 50/30/20
+│   │   │   ├── ChartsSection.jsx        # Evolução Mensal, Donut com centro KPI e Agenda Rápida
+│   │   │   ├── RecurrencesView.jsx      # Hub de Recorrentes (Agenda, Calendário, Anualizado 12x)
+│   │   │   ├── RecurringModal.jsx       # Criador interativo com templates e preview natural
+│   │   │   ├── TransactionsView.jsx     # Tabela interativa, categoria inline, lote e filtros
+│   │   │   ├── TransactionModal.jsx     # Modal com sugestão automática de categoria em tempo real
+│   │   │   ├── ImportStatementModal.jsx # Importador OFX/CSV com clusters de similaridade
+│   │   │   ├── CategoriesView.jsx       # Categorias com seletor de ícones + Regras Automáticas
+│   │   │   ├── BudgetingView.jsx        # Orçamento Teto com gastos previstos recorrentes
+│   │   │   ├── InflationModule.jsx      # Simulador de Inflação Composta
+│   │   │   └── EmergencyFundCalculator.jsx
 │   │   ├── utils/
-│   │   │   └── formatters.js        # Formatação BRL (R$) e datas brasileiras
-│   │   ├── api.js                   # Cliente HTTP (Fetch) para os endpoints
-│   │   ├── App.jsx                  # Estado mestre e layout principal
-│   │   ├── index.css                # Estilização Tailwind e scrollbars suaves
-│   │   └── main.jsx
-│   ├── package.json
-│   ├── tailwind.config.js
-│   └── vite.config.js
-├── start.sh                     # Script de inicialização para Linux / macOS
-├── start.bat                    # Script de inicialização para Windows
+│   │   │   ├── formatters.js            # Formatação BRL (R$), máscara de privacidade e datas
+│   │   │   └── categoryIcons.jsx        # Mapa dinâmico de ícones Lucide
+│   │   ├── api.js
+│   │   └── App.jsx
+├── PLANO_DESENVOLVIMENTO.md         # Especificação técnica e arquitetura detalhada
+├── start.sh                         # Inicialização rápida Linux / macOS
+├── start.bat                        # Inicialização rápida Windows
 └── README.md
 ```
 
@@ -62,7 +98,7 @@ controle_financeiro/
 
 ## 🚀 Como Executar Localmente
 
-### Opção 1: Execução Automática com 1 Comando (Recomendado)
+### Execução Automática com 1 Comando
 
 No terminal Linux / macOS:
 ```bash
@@ -74,57 +110,22 @@ No Windows:
 start.bat
 ```
 
-O script irá:
-1. Configurar o ambiente virtual Python se necessário.
-2. Iniciar o servidor **FastAPI** na porta `8000`.
-3. Iniciar o frontend **Vite** na porta `5173`.
-4. Abrir as URLs:
-   - Interface Web: [http://localhost:5173](http://localhost:5173)
-   - Documentação Swagger da API: [http://localhost:8000/docs](http://localhost:8000/docs)
+- **Interface Web:** [http://localhost:5173](http://localhost:5173)
+- **Documentação Swagger da API:** [http://localhost:8000/docs](http://localhost:8000/docs)
+
+### Executando os Testes Automatizados
+
+```bash
+./venv/bin/python -m unittest discover -s backend/tests -v
+```
 
 ---
 
-## 🧮 Lógica do Módulo de Estimativas de Inflação
+## 🗄️ Estrutura do Banco de Dados SQLite
 
-O módulo de projeção permite simular o custo de vida para os próximos **6 a 24 meses**:
-
-1. **Cálculo da Taxa Efetiva Mensal Composta:**
-   $$i_{mensal} = \left(1 + \frac{i_{anual}}{100}\right)^{\frac{1}{12}} - 1$$
-
-2. **Base Histórica Real:**
-   O sistema calcula a média mensal dos últimos $N$ meses (ex: últimos 3 meses) das despesas cadastradas no banco SQLite.
-
-3. **Filtro de Despesas Essenciais vs Estilo de Vida:**
-   O usuário pode optar por projetar apenas as despesas essenciais (alimentação, moradia, saúde, transporte básico) ou o custo de vida total.
-
-4. **Projeção Futura Mês a Mês:**
-   Para cada mês futuro $m \in [1..N]$:
-   $$\text{Custo Projetado}_m = \text{Custo Médio Base} \times (1 + i_{mensal})^m$$
-
-5. **Impacto Acumulado no Período:**
-   Calcula exatamente quanto a mais em R$ o usuário desembolsará acumuladamente ao longo de todo o período escolhido.
-
----
-
-## 📊 Estrutura do Banco de Dados SQLite
-
-### Tabela `categories`
-* `id` (INTEGER, PK)
-* `name` (VARCHAR, UNIQUE)
-* `type` (VARCHAR: `INCOME` ou `EXPENSE`)
-* `color` (VARCHAR, código hexadecimal ex: `#10B981`)
-* `icon` (VARCHAR)
-* `is_essential` (BOOLEAN): Marca categorias fundamentais para o cálculo de custo de vida mínimo.
-* `created_at` (DATETIME)
-
-### Tabela `transactions`
-* `id` (INTEGER, PK)
-* `description` (VARCHAR)
-* `amount` (FLOAT)
-* `date` (VARCHAR `YYYY-MM-DD`)
-* `type` (VARCHAR: `INCOME` ou `EXPENSE`)
-* `sub_type` (VARCHAR: `SALARY`, `ADVANCE`, `EXTRA`, `REGULAR`)
-* `category_id` (INTEGER, FK -> `categories.id`)
-* `payment_method` (VARCHAR: `PIX`, `Cartão de Crédito`, `Boleto`, etc.)
-* `notes` (TEXT)
-* `created_at` (DATETIME)
+* **`categories`:** `id`, `name`, `type`, `color`, `icon`, `is_essential`, `created_at`
+* **`transactions`:** `id`, `description`, `normalized_description`, `external_id`, `amount`, `date`, `type`, `sub_type`, `category_id`, `payment_method`, `notes`, `categorization_source`, `categorization_confidence`, `recurring_id`, `recurring_period`, `created_at`
+* **`categorization_rules`:** `id`, `pattern`, `match_type`, `category_id`, `type_filter`, `min_amount`, `max_amount`, `priority`, `usage_count`, `is_active`, `created_at`, `updated_at`
+* **`recurring_items`:** `id`, `title`, `description`, `match_keywords`, `amount`, `is_variable_amount`, `type`, `sub_type`, `category_id`, `payment_method`, `kind`, `frequency`, `day_of_month`, `day_of_week`, `month_of_year`, `start_date`, `end_date`, `total_installments`, `auto_create_transaction`, `is_active`, `notes`, `created_at`, `updated_at`
+* **`recurring_skips`:** `id`, `recurring_id`, `period`, `reason`, `created_at`
+* **`category_budgets`:** `id`, `category_id`, `monthly_limit`, `updated_at`

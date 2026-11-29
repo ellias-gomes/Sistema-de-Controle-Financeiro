@@ -1,27 +1,30 @@
 import React, { useState, useRef } from 'react';
-import { 
-  UploadCloud, 
-  FileSpreadsheet, 
-  AlertTriangle, 
-  CheckCircle2, 
-  X, 
-  ArrowUpRight, 
-  ArrowDownLeft, 
-  CheckSquare, 
+import {
+  UploadCloud,
+  FileSpreadsheet,
+  AlertTriangle,
+  CheckCircle2,
+  X,
+  CheckSquare,
   Square,
-  Sparkles,
-  Info
+  Repeat,
 } from 'lucide-react';
 import { formatCurrency, formatDateBR } from '../utils/formatters';
 import { api } from '../api';
+import { useUIFeedback } from './ToastProvider';
 
 export default function ImportStatementModal({ isOpen, onClose, categories, onSuccess }) {
+  const { toast } = useUIFeedback();
   const [file, setFile] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
   const [parsing, setParsing] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState(null);
   const [parsedData, setParsedData] = useState(null);
+  const [learnRules, setLearnRules] = useState(true);
+  const [reviewFilter, setReviewFilter] = useState('ALL');
+  const [similarPrompt, setSimilarPrompt] = useState(null);
+
   const fileInputRef = useRef(null);
 
   if (!isOpen) return null;
@@ -52,12 +55,13 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
   const handleFileSelected = async (selectedFile) => {
     const name = selectedFile.name.toLowerCase();
     if (!name.endsWith('.ofx') && !name.endsWith('.csv')) {
-      setError('Formato não suportado. Por favor, envie arquivos no formato .ofx ou .csv.');
+      setError('Formato não suportado. Envie arquivos no formato .ofx ou .csv.');
       return;
     }
 
     setFile(selectedFile);
     setError(null);
+    setSimilarPrompt(null);
     setParsing(true);
 
     try {
@@ -80,41 +84,94 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
 
   const handleSelectAll = (select) => {
     if (!parsedData) return;
-    const updated = parsedData.transactions.map(t => ({
+    const updated = parsedData.transactions.map((t) => ({
       ...t,
-      selected: select ? true : false
+      selected: Boolean(select),
     }));
     setParsedData({ ...parsedData, transactions: updated });
   };
 
   const handleDeselectDuplicates = () => {
     if (!parsedData) return;
-    const updated = parsedData.transactions.map(t => ({
+    const updated = parsedData.transactions.map((t) => ({
       ...t,
-      selected: t.is_duplicate ? false : t.selected
+      selected: t.is_duplicate ? false : t.selected,
     }));
     setParsedData({ ...parsedData, transactions: updated });
   };
 
   const handleClearAllCategories = () => {
     if (!parsedData) return;
-    const updated = parsedData.transactions.map(t => ({
+    const updated = parsedData.transactions.map((t) => ({
       ...t,
       category_id: null,
       category_name: 'Sem categoria',
-      category_color: '#94A3B8'
+      category_color: '#8A867E',
+      categorization_source: 'NONE',
+      categorization_confidence: 0,
     }));
     setParsedData({ ...parsedData, transactions: updated });
+    setSimilarPrompt(null);
   };
 
   const handleCategoryChange = (index, categoryId) => {
     if (!parsedData) return;
     const updated = [...parsedData.transactions];
-    const cat = categories.find(c => c.id === Number(categoryId));
-    updated[index].category_id = cat ? cat.id : null;
-    updated[index].category_name = cat ? cat.name : 'Sem categoria';
-    updated[index].category_color = cat ? cat.color : '#94A3B8';
+    const targetTx = updated[index];
+    const cat = categories.find((c) => c.id === Number(categoryId));
+
+    targetTx.category_id = cat ? cat.id : null;
+    targetTx.category_name = cat ? cat.name : 'Sem categoria';
+    targetTx.category_color = cat ? cat.color : '#8A867E';
+    targetTx.categorization_source = 'MANUAL';
+    targetTx.categorization_confidence = 1.0;
+    targetTx.learn_rule = Boolean(cat);
+
     setParsedData({ ...parsedData, transactions: updated });
+
+    if (cat && targetTx.similarity_group) {
+      const peers = updated.filter(
+        (t, idx) =>
+          idx !== index &&
+          t.similarity_group === targetTx.similarity_group &&
+          t.category_id !== cat.id
+      );
+      if (peers.length > 0) {
+        setSimilarPrompt({
+          groupKey: targetTx.similarity_group,
+          categoryId: cat.id,
+          categoryName: cat.name,
+          categoryColor: cat.color,
+          count: peers.length,
+          sampleDesc: targetTx.description,
+        });
+      } else {
+        setSimilarPrompt(null);
+      }
+    }
+  };
+
+  const handleApplyToSimilarInBatch = () => {
+    if (!parsedData || !similarPrompt) return;
+    const updated = parsedData.transactions.map((t) => {
+      if (t.similarity_group === similarPrompt.groupKey) {
+        return {
+          ...t,
+          category_id: similarPrompt.categoryId,
+          category_name: similarPrompt.categoryName,
+          category_color: similarPrompt.categoryColor,
+          categorization_source: 'BULK',
+          categorization_confidence: 1.0,
+          learn_rule: true,
+        };
+      }
+      return t;
+    });
+    setParsedData({ ...parsedData, transactions: updated });
+    toast.success(
+      `Categoria "${similarPrompt.categoryName}" aplicada a +${similarPrompt.count} lançamentos parecidos!`
+    );
+    setSimilarPrompt(null);
   };
 
   const handleDescriptionChange = (index, value) => {
@@ -126,9 +183,9 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
 
   const handleConfirmImport = async () => {
     if (!parsedData) return;
-    const selectedTxs = parsedData.transactions.filter(t => t.selected);
+    const selectedTxs = parsedData.transactions.filter((t) => t.selected);
     if (selectedTxs.length === 0) {
-      alert('Nenhuma transação selecionada para importar.');
+      toast.error('Selecione ao menos uma transação para importar.');
       return;
     }
 
@@ -136,7 +193,7 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
     setError(null);
 
     try {
-      const payload = selectedTxs.map(t => ({
+      const payload = selectedTxs.map((t) => ({
         date: t.date,
         description: t.description,
         amount: Number(t.amount),
@@ -144,10 +201,16 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
         sub_type: t.sub_type || 'REGULAR',
         category_id: t.category_id || null,
         payment_method: t.payment_method || 'PIX',
-        notes: `Importado de ${parsedData.filename || 'extrato'}`
+        notes: `Importado de ${parsedData.filename || 'extrato'}`,
+        external_id: t.external_id || null,
+        categorization_source: t.categorization_source || 'IMPORT',
+        categorization_confidence: t.categorization_confidence ?? null,
+        recurring_id: t.recurring_id || null,
+        recurring_period: t.recurring_period || null,
+        learn_rule: Boolean(t.learn_rule),
       }));
 
-      const res = await api.confirmImport(payload);
+      const res = await api.confirmImport(payload, learnRules);
       if (onSuccess) {
         await onSuccess(res);
       }
@@ -164,56 +227,111 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
     setFile(null);
     setParsedData(null);
     setError(null);
+    setSimilarPrompt(null);
+    setReviewFilter('ALL');
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
   };
 
-  // Calculations for stats
   const transactions = parsedData?.transactions || [];
-  const selectedCount = transactions.filter(t => t.selected).length;
-  const duplicateCount = transactions.filter(t => t.is_duplicate).length;
+  const selectedCount = transactions.filter((t) => t.selected).length;
+  const duplicateCount = transactions.filter((t) => t.is_duplicate).length;
+  const uncategorizedCount = transactions.filter((t) => !t.category_id).length;
+  const recurringMatchedCount = transactions.filter((t) => Boolean(t.recurring_id)).length;
+  const autoCategorizedCount = transactions.filter((t) => Boolean(t.category_id)).length;
+
   const totalIncomeSelected = transactions
-    .filter(t => t.selected && t.type === 'INCOME')
+    .filter((t) => t.selected && t.type === 'INCOME')
     .reduce((acc, t) => acc + t.amount, 0);
   const totalExpenseSelected = transactions
-    .filter(t => t.selected && t.type === 'EXPENSE')
+    .filter((t) => t.selected && t.type === 'EXPENSE')
     .reduce((acc, t) => acc + t.amount, 0);
 
+  const getSourceBadge = (tx) => {
+    if (!tx.category_id) {
+      return (
+        <span className="stamp border-warn/40 bg-warn-soft text-warn">
+          SEM SUGESTÃO
+        </span>
+      );
+    }
+    const src = tx.categorization_source;
+    const pct = tx.categorization_confidence ? Math.round(tx.categorization_confidence * 100) : 100;
+    if (src === 'RECURRING') {
+      return (
+        <span
+          className="stamp border-line-strong bg-subtle text-ink"
+          title={tx.categorization_reason}
+        >
+          <Repeat className="w-2.5 h-2.5" /> RECORRÊNCIA: {tx.recurring_title}
+        </span>
+      );
+    }
+    if (src === 'RULE') {
+      return (
+        <span
+          className="stamp border-ledger/40 bg-ledger-soft text-ledger"
+          title={tx.categorization_reason}
+        >
+          REGRA
+        </span>
+      );
+    }
+    if (src === 'SIMILARITY') {
+      return (
+        <span
+          className="stamp border-line-strong bg-subtle text-ink-secondary"
+          title={tx.categorization_reason}
+        >
+          SIMILAR {pct}%
+        </span>
+      );
+    }
+    if (src === 'KEYWORD') {
+      return (
+        <span
+          className="stamp border-line bg-subtle text-ink-muted"
+          title={tx.categorization_reason}
+        >
+          TERMO
+        </span>
+      );
+    }
+    if (src === 'MANUAL' || src === 'BULK') {
+      return (
+        <span className="stamp border-ledger/40 bg-ledger-soft text-ledger">
+          MANUAL
+        </span>
+      );
+    }
+    return null;
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-sm overflow-y-auto">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 w-full max-w-5xl flex flex-col max-h-[92vh] overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-        
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/50 backdrop-blur-[2px] overflow-y-auto">
+      <div className="bg-surface border border-line-strong rounded-lg w-full max-w-6xl flex flex-col max-h-[92vh] overflow-hidden shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 dark:border-slate-800/80">
-          <div className="flex items-center space-x-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-              <UploadCloud className="w-5 h-5" />
-            </div>
-            <div>
-              <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                Importação Inteligente de Extratos
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                  OFX & CSV
-                </span>
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Suporte nativo para Nubank, Inter, Itaú, Bradesco, BB, Santander e outros bancos
-              </p>
-            </div>
+        <div className="flex items-start justify-between px-6 py-4 border-b border-line">
+          <div>
+            <span className="ledger-label block">CONCILIAÇÃO BANCÁRIA · OFX / CSV</span>
+            <h2 className="font-serif text-xl font-medium text-ink mt-0.5">
+              Importação de Extrato
+            </h2>
           </div>
-          <button 
-            onClick={onClose} 
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-[4px] text-ink-muted hover:text-ink hover:bg-subtle transition-colors"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Content Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-5">
+        <div className="flex-1 overflow-y-auto p-6 space-y-4">
           {error && (
-            <div className="flex items-start space-x-3 p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs">
+            <div className="flex items-start gap-2.5 p-3.5 rounded-[5px] bg-danger-soft border border-danger/30 text-danger text-xs">
               <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
               <span>{error}</span>
             </div>
@@ -226,10 +344,10 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
               onClick={() => fileInputRef.current?.click()}
-              className={`border-2 border-dashed rounded-2xl p-10 flex flex-col items-center justify-center text-center cursor-pointer transition-all duration-200 ${
-                isDragging 
-                  ? 'border-emerald-500 bg-emerald-500/5 dark:bg-emerald-500/10 scale-[0.99]' 
-                  : 'border-slate-300 dark:border-slate-700 hover:border-emerald-500 dark:hover:border-emerald-500 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+              className={`border border-dashed rounded-md p-12 text-center cursor-pointer transition-colors ${
+                isDragging
+                  ? 'border-ink bg-subtle'
+                  : 'border-line-strong bg-subtle/40 hover:bg-subtle/80'
               }`}
             >
               <input
@@ -239,192 +357,275 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
                 onChange={handleFileChange}
                 className="hidden"
               />
-              <div className="w-16 h-16 rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-4">
-                <FileSpreadsheet className="w-8 h-8" />
+              <div className="w-12 h-12 rounded-md border border-line bg-surface text-ink-secondary flex items-center justify-center mx-auto mb-4">
+                {parsing ? (
+                  <UploadCloud className="w-6 h-6 animate-pulse" />
+                ) : (
+                  <FileSpreadsheet className="w-6 h-6" />
+                )}
               </div>
-              <h3 className="text-base font-semibold text-slate-800 dark:text-slate-200 mb-1">
-                {parsing ? 'Processando e categorizando extrato...' : 'Arraste seu extrato bancário aqui'}
+              <h3 className="font-serif text-xl font-medium text-ink mb-1.5">
+                {parsing
+                  ? 'Processando extrato e conciliando histórico...'
+                  : 'Arraste seu extrato bancário (.OFX ou .CSV) ou clique para selecionar'}
               </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mb-4">
-                ou clique para selecionar do seu computador. Aceitamos arquivos <strong>.OFX</strong> ou <strong>.CSV</strong>.
+              <p className="font-mono text-[11px] uppercase tracking-wider text-ink-muted mb-5">
+                NUBANK · INTER · ITAÚ · BRADESCO · SANTANDER · BB · C6 · XP
               </p>
-              
-              <div className="flex items-center gap-2 text-xs text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-3 py-1.5 rounded-lg font-medium">
-                <Sparkles className="w-3.5 h-3.5" />
-                Categorização automática instantânea por palavras-chave
-              </div>
 
-              {parsing && (
-                <div className="mt-6 flex items-center space-x-2 text-xs text-slate-500">
-                  <div className="w-4 h-4 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
-                  <span>Lendo registros, aplicando regras e verificando duplicidades...</span>
-                </div>
-              )}
+              <div className="flex flex-wrap items-center justify-center gap-2 font-mono text-[10px] uppercase tracking-wider text-ink-secondary">
+                <span className="px-2.5 py-1 rounded-[4px] border border-line bg-surface">
+                  Matching por Histórico
+                </span>
+                <span className="px-2.5 py-1 rounded-[4px] border border-line bg-surface">
+                  Conciliação de Fixos
+                </span>
+                <span className="px-2.5 py-1 rounded-[4px] border border-line bg-surface">
+                  Detecção de Duplicidade
+                </span>
+              </div>
             </div>
           ) : (
-            /* Parsed Review Table */
+            /* Parsed Review State */
             <div className="space-y-4">
-              {/* Summary Metrics Bar */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-700/60">
-                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 block">Arquivo</span>
-                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate block" title={parsedData.filename}>
+              {/* 5-Cell Swiss Summary Strip */}
+              <div className="ledger-strip grid grid-cols-2 sm:grid-cols-5">
+                <div className="p-3.5 border-b sm:border-b-0 border-r border-line">
+                  <span className="ledger-label block">ARQUIVO</span>
+                  <span
+                    className="font-mono text-xs font-semibold text-ink truncate block mt-1"
+                    title={parsedData.filename}
+                  >
                     {parsedData.filename}
                   </span>
-                  <span className="text-[10px] text-slate-400 mt-0.5 block">{parsedData.total_found} transações</span>
-                </div>
-
-                <div className="p-3 rounded-xl bg-emerald-500/5 dark:bg-emerald-500/10 border border-emerald-500/20">
-                  <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                    <ArrowUpRight className="w-3.5 h-3.5" /> Entradas Selecionadas
-                  </span>
-                  <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400 mt-0.5 block">
-                    {formatCurrency(totalIncomeSelected)}
+                  <span className="font-mono text-[10px] text-ink-muted mt-0.5 block tabular-nums">
+                    {autoCategorizedCount}/{parsedData.total_found} classificadas
                   </span>
                 </div>
 
-                <div className="p-3 rounded-xl bg-rose-500/5 dark:bg-rose-500/10 border border-rose-500/20">
-                  <span className="text-[11px] font-medium text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                    <ArrowDownLeft className="w-3.5 h-3.5" /> Saídas Selecionadas
-                  </span>
-                  <span className="text-sm font-bold text-rose-600 dark:text-rose-400 mt-0.5 block">
-                    {formatCurrency(totalExpenseSelected)}
+                <div className="p-3.5 border-b sm:border-b-0 sm:border-r border-line">
+                  <span className="ledger-label block">ENTRADAS SEL.</span>
+                  <span className="font-mono text-sm font-semibold text-ledger mt-1 block tabular-nums">
+                    +{formatCurrency(totalIncomeSelected)}
                   </span>
                 </div>
 
-                <div className="p-3 rounded-xl bg-amber-500/5 dark:bg-amber-500/10 border border-amber-500/20">
-                  <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400 flex items-center gap-1">
-                    <AlertTriangle className="w-3.5 h-3.5" /> Possíveis Duplicadas
+                <div className="p-3.5 border-b sm:border-b-0 border-r border-line">
+                  <span className="ledger-label block">SAÍDAS SEL.</span>
+                  <span className="font-mono text-sm font-semibold text-ink mt-1 block tabular-nums">
+                    -{formatCurrency(totalExpenseSelected)}
                   </span>
-                  <span className="text-sm font-bold text-amber-600 dark:text-amber-400 mt-0.5 block">
+                </div>
+
+                <div className="p-3.5 border-r border-line">
+                  <span className="ledger-label block">RECORRÊNCIAS</span>
+                  <span className="font-mono text-sm font-semibold text-ink mt-1 block tabular-nums">
+                    {recurringMatchedCount} conciliada(s)
+                  </span>
+                </div>
+
+                <div className="p-3.5 col-span-2 sm:col-span-1 border-t sm:border-t-0 border-line">
+                  <span className="ledger-label block">DUPLICADAS</span>
+                  <span
+                    className={`font-mono text-sm font-semibold mt-1 block tabular-nums ${
+                      duplicateCount > 0 ? 'text-warn' : 'text-ink-muted'
+                    }`}
+                  >
                     {duplicateCount} detectada(s)
                   </span>
                 </div>
               </div>
 
-              {/* Action Toolbar */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-1">
-                <div className="flex items-center space-x-2 text-xs">
+              {/* Contextual Batch Similarity Banner */}
+              {similarPrompt && (
+                <div className="bg-ink text-ink-inverse rounded-md px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-xs">
+                    <span className="font-mono text-[10px] uppercase tracking-wider opacity-75 mr-2">
+                      AGRUPAMENTO
+                    </span>
+                    Encontramos mais <strong>{similarPrompt.count} lançamento(s) parecido(s)</strong>{' '}
+                    com <em>"{similarPrompt.sampleDesc}"</em> neste extrato.
+                  </div>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleApplyToSimilarInBatch}
+                      className="h-7 px-3 rounded-[4px] bg-surface text-ink text-xs font-semibold hover:opacity-90 transition-opacity"
+                    >
+                      Aplicar "{similarPrompt.categoryName}" em todos ({similarPrompt.count})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimilarPrompt(null)}
+                      className="p-1 text-ink-inverse/70 hover:text-ink-inverse"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Action & Filter Toolbar */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  {[
+                    { id: 'ALL', label: `Todas (${transactions.length})` },
+                    { id: 'UNCATEGORIZED', label: `Sem Categoria (${uncategorizedCount})` },
+                    { id: 'RECURRING', label: `Recorrentes (${recurringMatchedCount})` },
+                    { id: 'DUPLICATES', label: `Duplicadas (${duplicateCount})` },
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setReviewFilter(tab.id)}
+                      className={`h-7 px-2.5 rounded-[4px] text-xs font-medium border transition-colors ${
+                        reviewFilter === tab.id
+                          ? 'bg-ink text-ink-inverse border-ink font-semibold'
+                          : 'bg-surface text-ink-secondary border-line hover:bg-subtle hover:text-ink'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+
+                  <span className="mx-1 text-line-strong">|</span>
+
                   <button
+                    type="button"
                     onClick={() => handleSelectAll(true)}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-medium transition-colors"
+                    className="btn-hairline h-7 px-2.5 text-[11px]"
                   >
-                    Selecionar Todas
+                    Marcar Todas
                   </button>
                   <button
+                    type="button"
                     onClick={() => handleSelectAll(false)}
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-medium transition-colors"
+                    className="btn-hairline h-7 px-2.5 text-[11px]"
                   >
-                    Desmarcar Todas
+                    Desmarcar
                   </button>
                   <button
                     type="button"
                     onClick={handleClearAllCategories}
-                    title="Remover sugestões de categoria para preencher manualmente"
-                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 font-medium transition-colors"
+                    className="btn-hairline h-7 px-2.5 text-[11px]"
                   >
-                    Deixar Categorias Vazias
+                    Limpar Categorias
                   </button>
                   {duplicateCount > 0 && (
                     <button
+                      type="button"
                       onClick={handleDeselectDuplicates}
-                      className="px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-400 font-medium transition-colors"
+                      className="h-7 px-2.5 rounded-[5px] text-[11px] font-medium border border-warn/40 bg-warn-soft text-warn hover:opacity-90 transition-opacity"
                     >
-                      Desmarcar Duplicadas ({duplicateCount})
+                      Ignorar Duplicadas ({duplicateCount})
                     </button>
                   )}
                 </div>
 
                 <button
+                  type="button"
                   onClick={handleReset}
-                  className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline"
+                  className="font-mono text-[11px] text-ink-secondary hover:text-ink underline"
                 >
-                  Carregar outro arquivo
+                  Trocar arquivo
                 </button>
               </div>
 
-              {/* Transactions Review Table */}
-              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden max-h-[46vh] overflow-y-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-100/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800">
+              {/* Review Ledger Table */}
+              <div className="ledger-strip max-h-[44vh] overflow-y-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-subtle font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-ink-muted sticky top-0 z-10 border-b border-line">
                     <tr>
                       <th className="py-2.5 px-3 w-10 text-center">Sel.</th>
                       <th className="py-2.5 px-3 w-24">Data</th>
-                      <th className="py-2.5 px-3">Descrição da Transação</th>
-                      <th className="py-2.5 px-3 w-28">Tipo</th>
-                      <th className="py-2.5 px-3 w-52">Categoria Sugerida</th>
+                      <th className="py-2.5 px-3">Histórico & Classificação</th>
+                      <th className="py-2.5 px-3 w-24">Tipo</th>
+                      <th className="py-2.5 px-3 w-60">Categoria Atribuída</th>
                       <th className="py-2.5 px-3 text-right w-28">Valor</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  <tbody className="divide-y divide-line">
                     {transactions.map((tx, idx) => {
+                      if (reviewFilter === 'UNCATEGORIZED' && tx.category_id) return null;
+                      if (reviewFilter === 'RECURRING' && !tx.recurring_id) return null;
+                      if (reviewFilter === 'DUPLICATES' && !tx.is_duplicate) return null;
+
                       const isExpense = tx.type === 'EXPENSE';
-                      const relevantCategories = categories.filter(c => c.type === tx.type);
+                      const relevantCategories = categories.filter((c) => c.type === tx.type);
 
                       return (
-                        <tr 
+                        <tr
                           key={tx.id || idx}
-                          className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors ${
-                            tx.is_duplicate ? 'bg-amber-500/5' : ''
+                          className={`hover:bg-subtle/60 transition-colors ${
+                            tx.is_duplicate ? 'bg-warn-soft/50' : ''
                           } ${!tx.selected ? 'opacity-50' : ''}`}
                         >
-                          {/* Checkbox */}
                           <td className="py-2 px-3 text-center">
                             <button
                               type="button"
                               onClick={() => handleToggleSelect(idx)}
-                              className="text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400"
+                              className="text-ink-muted hover:text-ink"
                             >
                               {tx.selected ? (
-                                <CheckSquare className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                                <CheckSquare className="w-4 h-4 text-ink" />
                               ) : (
-                                <Square className="w-4 h-4 text-slate-400" />
+                                <Square className="w-4 h-4 text-ink-muted" />
                               )}
                             </button>
                           </td>
 
-                          {/* Date */}
-                          <td className="py-2 px-3 font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          <td className="py-2 px-3 font-mono text-[11px] text-ink-secondary whitespace-nowrap tabular-nums">
                             {formatDateBR(tx.date)}
                           </td>
 
-                          {/* Description */}
                           <td className="py-2 px-3">
                             <div className="flex flex-col">
                               <input
                                 type="text"
                                 value={tx.description}
                                 onChange={(e) => handleDescriptionChange(idx, e.target.value)}
-                                className="w-full bg-transparent border-b border-transparent hover:border-slate-300 dark:hover:border-slate-600 focus:border-emerald-500 focus:outline-none text-slate-800 dark:text-slate-200 py-0.5 text-xs font-medium"
+                                className="w-full bg-transparent border-b border-transparent hover:border-line-strong focus:border-ink focus:outline-none text-ink py-0.5 text-xs font-medium"
                               />
-                              {tx.is_duplicate && (
-                                <span className="inline-flex items-center gap-1 text-[10px] text-amber-600 dark:text-amber-400 font-semibold mt-0.5">
-                                  <AlertTriangle className="w-3 h-3" /> Possível duplicata já existente
-                                </span>
-                              )}
+                              <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                {getSourceBadge(tx)}
+                                {tx.similar_peers_count > 0 && (
+                                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-[3px] bg-subtle border border-line text-ink-muted">
+                                    +{tx.similar_peers_count} parecido(s)
+                                  </span>
+                                )}
+                                {tx.is_duplicate && (
+                                  <span className="stamp border-warn/40 bg-warn-soft text-warn">
+                                    <AlertTriangle className="w-2.5 h-2.5" /> JÁ NO BANCO
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           </td>
 
-                          {/* Type */}
                           <td className="py-2 px-3 whitespace-nowrap">
-                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                              isExpense 
-                                ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400' 
-                                : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                            }`}>
-                              {isExpense ? 'Despesa' : 'Receita'}
+                            <span
+                              className={`stamp ${
+                                isExpense
+                                  ? 'border-line bg-subtle text-ink-secondary'
+                                  : 'border-ledger/40 bg-ledger-soft text-ledger'
+                              }`}
+                            >
+                              {isExpense ? 'SAÍDA' : 'ENTRADA'}
                             </span>
                           </td>
 
-                          {/* Category Selector with Auto-suggestion */}
                           <td className="py-2 px-3">
                             <select
                               value={tx.category_id || ''}
                               onChange={(e) => handleCategoryChange(idx, e.target.value)}
-                              className="w-full text-xs py-1 px-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                              className={`ledger-input h-8 w-full ${
+                                tx.category_id
+                                  ? 'font-medium'
+                                  : 'border-warn/50 bg-warn-soft text-warn font-medium'
+                              }`}
                             >
-                              <option value="">Selecione categoria...</option>
-                              {relevantCategories.map(cat => (
+                              <option value="">Sem categoria (escolher...)</option>
+                              {relevantCategories.map((cat) => (
                                 <option key={cat.id} value={cat.id}>
                                   {cat.name}
                                 </option>
@@ -432,10 +633,10 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
                             </select>
                           </td>
 
-                          {/* Amount */}
-                          <td className="py-2 px-3 text-right font-bold whitespace-nowrap">
-                            <span className={isExpense ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}>
-                              {isExpense ? '-' : '+'}{formatCurrency(tx.amount)}
+                          <td className="py-2 px-3 text-right font-mono font-semibold whitespace-nowrap tabular-nums">
+                            <span className={isExpense ? 'text-ink' : 'text-ledger'}>
+                              {isExpense ? '-' : '+'}
+                              {formatCurrency(tx.amount)}
                             </span>
                           </td>
                         </tr>
@@ -449,49 +650,51 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between px-6 py-4 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-900/50">
-          <div className="text-xs text-slate-500 dark:text-slate-400">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 border-t border-line bg-elevated">
+          <div className="flex flex-wrap items-center gap-4 text-xs text-ink-secondary">
             {parsedData && (
-              <span>
-                <strong>{selectedCount}</strong> de {parsedData.total_found} transações selecionadas
-              </span>
+              <>
+                <span className="font-mono tabular-nums">
+                  <strong className="text-ink">{selectedCount}</strong>/{parsedData.total_found}{' '}
+                  selecionadas
+                </span>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-ink font-medium">
+                  <input
+                    type="checkbox"
+                    checked={learnRules}
+                    onChange={(e) => setLearnRules(e.target.checked)}
+                    className="rounded accent-[var(--ink-primary)]"
+                  />
+                  <span>Aprender regras com minhas correções manuais</span>
+                </label>
+              </>
             )}
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center justify-end gap-2">
             <button
+              type="button"
               onClick={onClose}
               disabled={importing}
-              className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className="btn-hairline"
             >
               Cancelar
             </button>
             {parsedData && (
               <button
+                type="button"
                 onClick={handleConfirmImport}
                 disabled={importing || selectedCount === 0}
-                className={`flex items-center space-x-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white shadow-sm transition-all ${
-                  importing || selectedCount === 0
-                    ? 'bg-slate-400 cursor-not-allowed'
-                    : 'bg-emerald-600 hover:bg-emerald-500 shadow-emerald-600/20 active:scale-[0.98]'
-                }`}
+                className="btn-ink"
               >
-                {importing ? (
-                  <>
-                    <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                    <span>Importando...</span>
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Importar {selectedCount} Transações</span>
-                  </>
-                )}
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>
+                  {importing ? 'Importando...' : `Confirmar Importação (${selectedCount})`}
+                </span>
               </button>
             )}
           </div>
         </div>
-
       </div>
     </div>
   );

@@ -5,10 +5,9 @@ const API_BASE_URL = typeof window !== 'undefined' && window.location.port === '
 async function request(endpoint, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const sep = endpoint.includes('?') ? '&' : '?';
-  // Append cache buster to GET requests to guarantee fresh data
   const finalEndpoint = method === 'GET' ? `${endpoint}${sep}_t=${Date.now()}` : endpoint;
   const url = `${API_BASE_URL}${finalEndpoint}`;
-  
+
   const headers = {
     'Content-Type': 'application/json',
     'Cache-Control': 'no-cache, no-store',
@@ -17,10 +16,10 @@ async function request(endpoint, options = {}) {
   };
 
   try {
-    const response = await fetch(url, { 
-      ...options, 
+    const response = await fetch(url, {
+      ...options,
       cache: 'no-store',
-      headers 
+      headers,
     });
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({ detail: 'Erro na requisição' }));
@@ -47,7 +46,11 @@ export const api = {
     if (filters.month) params.append('month', filters.month);
     if (filters.type) params.append('type', filters.type);
     if (filters.sub_type) params.append('sub_type', filters.sub_type);
-    if (filters.category_id) params.append('category_id', filters.category_id);
+    if (filters.category_id === 'uncategorized' || filters.uncategorized) {
+      params.append('uncategorized', 'true');
+    } else if (filters.category_id) {
+      params.append('category_id', filters.category_id);
+    }
     if (filters.search) params.append('search', filters.search);
     if (filters.limit) params.append('limit', filters.limit);
     if (filters.offset) params.append('offset', filters.offset);
@@ -72,6 +75,13 @@ export const api = {
   deleteTransaction: (id) => {
     return request(`/transactions/${id}`, {
       method: 'DELETE',
+    });
+  },
+
+  bulkDeleteTransactions: (transactionIds) => {
+    return request('/transactions/bulk-delete', {
+      method: 'POST',
+      body: JSON.stringify({ transaction_ids: transactionIds }),
     });
   },
 
@@ -103,6 +113,135 @@ export const api = {
 
   deleteCategory: (id) => {
     return request(`/categories/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // Categorization & Similarity Engine
+  getCategorizationRules: () => {
+    return request('/categorization/rules');
+  },
+
+  createCategorizationRule: (data) => {
+    return request('/categorization/rules', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  updateCategorizationRule: (id, data) => {
+    return request(`/categorization/rules/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  },
+
+  deleteCategorizationRule: (id) => {
+    return request(`/categorization/rules/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  suggestCategory: ({ description, type = 'EXPENSE', amount = null }) => {
+    return request('/categorization/suggest', {
+      method: 'POST',
+      body: JSON.stringify({ description, type, amount }),
+    });
+  },
+
+  findSimilarExistingTransactions: ({ description, type = 'EXPENSE', excludeTxId = null, onlyUncategorized = false, threshold = 0.72 }) => {
+    return request('/categorization/similar-existing', {
+      method: 'POST',
+      body: JSON.stringify({
+        description,
+        type,
+        exclude_tx_id: excludeTxId,
+        only_uncategorized: onlyUncategorized,
+        threshold,
+      }),
+    });
+  },
+
+  applyBulkCategorization: ({ transactionIds, categoryId, saveRule = false, descriptionForRule = null, rulePattern = null, transactionType = 'EXPENSE' }) => {
+    return request('/categorization/apply-bulk', {
+      method: 'POST',
+      body: JSON.stringify({
+        transaction_ids: transactionIds,
+        category_id: Number(categoryId),
+        save_rule: Boolean(saveRule),
+        description_for_rule: descriptionForRule,
+        rule_pattern: rulePattern,
+        transaction_type: transactionType,
+      }),
+    });
+  },
+
+  reprocessUncategorized: () => {
+    return request('/categorization/reprocess-uncategorized', {
+      method: 'POST',
+    });
+  },
+
+  // Recurrences (Custos & Receitas Recorrentes)
+  getRecurrences: ({ type = null, activeOnly = false } = {}) => {
+    const params = new URLSearchParams();
+    if (type) params.append('type', type);
+    if (activeOnly) params.append('active_only', 'true');
+    const qs = params.toString();
+    return request(`/recurrences/${qs ? '?' + qs : ''}`);
+  },
+
+  getRecurrencesMonthOverview: (month) => {
+    const query = month ? `?month=${encodeURIComponent(month)}` : '';
+    return request(`/recurrences/month-overview${query}`);
+  },
+
+  getRecurringCandidates: () => {
+    return request('/recurrences/candidates');
+  },
+
+  createRecurrence: (data) => {
+    return request('/recurrences/', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  updateRecurrence: (id, data) => {
+    return request(`/recurrences/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  },
+
+  deleteRecurrence: (id) => {
+    return request(`/recurrences/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  confirmRecurrenceOccurrence: (id, { period, date = null, actualAmount = null, paymentMethod = null, notes = null }) => {
+    return request(`/recurrences/${id}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify({
+        period,
+        date,
+        actual_amount: actualAmount,
+        payment_method: paymentMethod,
+        notes,
+      }),
+    });
+  },
+
+  skipRecurrenceOccurrence: (id, { period, reason = 'Pulado pelo usuário' }) => {
+    return request(`/recurrences/${id}/skip`, {
+      method: 'POST',
+      body: JSON.stringify({ period, reason }),
+    });
+  },
+
+  unskipRecurrenceOccurrence: (id, period) => {
+    return request(`/recurrences/${id}/skip/${encodeURIComponent(period)}`, {
       method: 'DELETE',
     });
   },
@@ -149,10 +288,13 @@ export const api = {
     return await response.json();
   },
 
-  confirmImport: (transactions) => {
+  confirmImport: (transactions, learnRulesFromManual = true) => {
     return request('/import/confirm', {
       method: 'POST',
-      body: JSON.stringify({ transactions }),
+      body: JSON.stringify({
+        transactions,
+        learn_rules_from_manual: learnRulesFromManual,
+      }),
     });
   },
 
@@ -178,4 +320,3 @@ export const api = {
     });
   },
 };
-

@@ -3,9 +3,123 @@
 @tailwind utilities;
 
 @layer base {
-  body {
-    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  :root {
+    --bg-canvas: #F6F5F1;
+    --bg-surface: #FFFFFF;
+    --bg-subtle: #EFECE6;
+    --bg-elevated: #FAF9F6;
+    --border-hairline: #E2DFD7;
+    --border-strong: #C8C4B8;
+    --ink-primary: #141413;
+    --ink-secondary: #57554F;
+    --ink-muted: #8A867E;
+    --ink-inverse: #F6F5F1;
+    --accent-ledger: #0F6A4B;
+    --accent-ledger-soft: rgba(15, 106, 75, 0.08);
+    --signal-danger: #B93829;
+    --signal-danger-soft: rgba(185, 56, 41, 0.08);
+    --signal-warn: #A66914;
+    --signal-warn-soft: rgba(166, 105, 20, 0.09);
+
+    --rgb-canvas: 246 245 241;
+    --rgb-surface: 255 255 255;
+    --rgb-subtle: 239 236 230;
+    --rgb-elevated: 250 249 246;
+    --rgb-line: 226 223 215;
+    --rgb-line-strong: 200 196 184;
+    --rgb-ink: 20 20 19;
+    --rgb-ink-secondary: 87 85 79;
+    --rgb-ink-muted: 138 134 126;
+    --rgb-ink-inverse: 246 245 241;
+    --rgb-ledger: 15 106 75;
+    --rgb-danger: 185 56 41;
+    --rgb-warn: 166 105 20;
   }
+
+  .dark {
+    --bg-canvas: #0C0C0D;
+    --bg-surface: #131315;
+    --bg-subtle: #1B1B1E;
+    --bg-elevated: #222226;
+    --border-hairline: #26262A;
+    --border-strong: #3A3A40;
+    --ink-primary: #F2F0EB;
+    --ink-secondary: #A19E97;
+    --ink-muted: #6E6B65;
+    --ink-inverse: #0C0C0D;
+    --accent-ledger: #2CC990;
+    --accent-ledger-soft: rgba(44, 201, 144, 0.10);
+    --signal-danger: #F06A5B;
+    --signal-danger-soft: rgba(240, 106, 91, 0.10);
+    --signal-warn: #E5A93C;
+    --signal-warn-soft: rgba(229, 169, 60, 0.10);
+
+    --rgb-canvas: 12 12 13;
+    --rgb-surface: 19 19 21;
+    --rgb-subtle: 27 27 30;
+    --rgb-elevated: 34 34 38;
+    --rgb-line: 38 38 42;
+    --rgb-line-strong: 58 58 64;
+    --rgb-ink: 242 240 235;
+    --rgb-ink-secondary: 161 158 151;
+    --rgb-ink-muted: 110 107 101;
+    --rgb-ink-inverse: 12 12 13;
+    --rgb-ledger: 44 201 144;
+    --rgb-danger: 240 106 91;
+    --rgb-warn: 229 169 60;
+  }
+
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+@layer components {
+  .ledger-panel {
+    @apply bg-surface border border-line rounded-md;
+  }
+
+  .ledger-strip {
+    @apply bg-surface border border-line rounded-md overflow-hidden;
+  }
+
+  .ledger-label {
+    @apply font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-ink-muted;
+  }
+
+  .ledger-input {
+    @apply h-9 px-3 text-xs bg-surface border border-line rounded-[5px] text-ink placeholder:text-ink-muted focus:outline-none focus:border-ink transition-colors;
+  }
+
+  select.ledger-input {
+    padding-top: 0;
+    padding-bottom: 0;
+    line-height: 2.125rem;
+  }
+
+  .btn-ink {
+    @apply inline-flex items-center justify-center gap-1.5 h-8 px-3.5 rounded-[5px] text-xs font-semibold bg-ink text-ink-inverse hover:opacity-90 active:translate-y-px transition-all disabled:opacity-40 disabled:pointer-events-none;
+  }
+
+  .btn-hairline {
+    @apply inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-[5px] text-xs font-medium bg-surface hover:bg-subtle text-ink border border-line hover:border-line-strong transition-colors disabled:opacity-40 disabled:pointer-events-none;
+  }
+
+  .btn-danger-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-[5px] text-xs font-medium text-danger border border-line hover:border-danger hover:bg-danger-soft transition-colors disabled:opacity-40;
+  }
+
+  .stamp {
+    @apply inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] font-mono text-[10px] font-medium uppercase tracking-wider border;
+  }
+}
+
+/* Tabular numerals for strict financial alignment */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 /* Custom smooth scrollbar */
@@ -19,18 +133,27 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.3);
-  border-radius: 9999px;
+  background: rgba(138, 134, 126, 0.28);
+  border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.5);
+  background: rgba(138, 134, 126, 0.48);
 }
 
 .dark ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.2);
+  background: rgba(161, 158, 151, 0.22);
 }
 
 .dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.4);
+  background: rgba(161, 158, 151, 0.38);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }

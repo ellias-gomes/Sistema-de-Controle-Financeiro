@@ -8,23 +8,41 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+        sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
+        serif: ['Newsreader', 'Georgia', 'serif'],
+        mono: ['"JetBrains Mono"', 'ui-monospace', 'monospace'],
       },
       colors: {
-        dark: {
-          bg: '#0F172A',
-          card: '#1E293B',
-          border: '#334155',
-          hover: '#283548',
-          text: '#F8FAFC',
-          muted: '#94A3B8',
+        canvas: 'rgb(var(--rgb-canvas) / <alpha-value>)',
+        surface: 'rgb(var(--rgb-surface) / <alpha-value>)',
+        subtle: 'rgb(var(--rgb-subtle) / <alpha-value>)',
+        elevated: 'rgb(var(--rgb-elevated) / <alpha-value>)',
+        line: 'rgb(var(--rgb-line) / <alpha-value>)',
+        'line-strong': 'rgb(var(--rgb-line-strong) / <alpha-value>)',
+        ink: {
+          DEFAULT: 'rgb(var(--rgb-ink) / <alpha-value>)',
+          secondary: 'rgb(var(--rgb-ink-secondary) / <alpha-value>)',
+          muted: 'rgb(var(--rgb-ink-muted) / <alpha-value>)',
+          inverse: 'rgb(var(--rgb-ink-inverse) / <alpha-value>)',
+        },
+        ledger: {
+          DEFAULT: 'rgb(var(--rgb-ledger) / <alpha-value>)',
+          soft: 'var(--accent-ledger-soft)',
+        },
+        danger: {
+          DEFAULT: 'rgb(var(--rgb-danger) / <alpha-value>)',
+          soft: 'var(--signal-danger-soft)',
+        },
+        warn: {
+          DEFAULT: 'rgb(var(--rgb-warn) / <alpha-value>)',
+          soft: 'var(--signal-warn-soft)',
         },
       },
       boxShadow: {
-        'soft': '0 4px 20px -2px rgba(0, 0, 0, 0.05)',
-        'soft-dark': '0 4px 20px -2px rgba(0, 0, 0, 0.25)',
-      }
+        'soft': '0 1px 2px rgba(20, 20, 19, 0.04)',
+        'soft-dark': '0 1px 2px rgba(0, 0, 0, 0.25)',
+      },
     },
   },
   plugins: [],
-}
+};

@@ -9,17 +9,33 @@ import InflationModule from './components/InflationModule';
 import BudgetingView from './components/BudgetingView';
 import EmergencyFundCalculator from './components/EmergencyFundCalculator';
 import ImportStatementModal from './components/ImportStatementModal';
+import RecurrencesView from './components/RecurrencesView';
+import RecurringModal from './components/RecurringModal';
+import { UIFeedbackProvider, useUIFeedback } from './components/ToastProvider';
+import { setGlobalPrivacyMask } from './utils/formatters';
 import { api } from './api';
 
-export default function App() {
+function AppContent() {
+  const { toast, confirm } = useUIFeedback();
   const today = new Date();
   const currentMonthStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}`;
 
   const [currentTab, setCurrentTab] = useState('dashboard');
   const [selectedMonth, setSelectedMonth] = useState(currentMonthStr);
   const [darkMode, setDarkMode] = useState(() => {
-    return localStorage.getItem('finflow_dark_mode') === 'true' || 
-      window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const saved = localStorage.getItem('finflow_dark_mode');
+    if (saved !== null) return saved === 'true';
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  });
+
+  const [privacyMode, setPrivacyMode] = useState(() => {
+    const initial = localStorage.getItem('finflow_privacy_mode') === 'true';
+    setGlobalPrivacyMask(initial);
+    return initial;
+  });
+
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    return localStorage.getItem('finflow_sidebar_collapsed') === 'true';
   });
 
   const [dashboardData, setDashboardData] = useState(null);
@@ -33,13 +49,19 @@ export default function App() {
     type: '',
     sub_type: '',
     category_id: '',
+    uncategorized: false,
     month: currentMonthStr,
   });
 
-  // Modal state
+  // Modals state
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [editingTransaction, setEditingTransaction] = useState(null);
+
+  // Recurring Modal state
+  const [isRecurringModalOpen, setIsRecurringModalOpen] = useState(false);
+  const [editingRecurrence, setEditingRecurrence] = useState(null);
+  const [recurringPrefill, setRecurringPrefill] = useState(null);
 
   // Apply dark mode class to <html>
   useEffect(() => {
@@ -51,9 +73,25 @@ export default function App() {
     localStorage.setItem('finflow_dark_mode', darkMode);
   }, [darkMode]);
 
+  // Apply privacy mask globally
+  const handleTogglePrivacy = (val) => {
+    setGlobalPrivacyMask(val);
+    setPrivacyMode(val);
+    localStorage.setItem('finflow_privacy_mode', String(val));
+  };
+
+  // Persist sidebar state
+  const handleSetSidebarCollapsed = (updater) => {
+    setSidebarCollapsed((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      localStorage.setItem('finflow_sidebar_collapsed', String(next));
+      return next;
+    });
+  };
+
   // Sync selectedMonth with txFilters.month
   useEffect(() => {
-    setTxFilters(prev => ({ ...prev, month: selectedMonth }));
+    setTxFilters((prev) => ({ ...prev, month: selectedMonth }));
   }, [selectedMonth]);
 
   // Load Categories
@@ -86,17 +124,21 @@ export default function App() {
     }
   };
 
+  const refreshAllData = async () => {
+    await Promise.all([loadCategories(), loadDashboardData(), loadTransactions()]);
+  };
+
   // Initial load
   useEffect(() => {
     const init = async () => {
       setLoading(true);
-      await Promise.all([loadCategories(), loadDashboardData(), loadTransactions()]);
+      await refreshAllData();
       setLoading(false);
     };
     init();
   }, []);
 
-  // When month changes, reload dashboard and transactions
+  // When month changes, reload dashboard
   useEffect(() => {
     loadDashboardData();
   }, [selectedMonth]);
@@ -105,7 +147,7 @@ export default function App() {
     loadTransactions();
   }, [txFilters]);
 
-  // When switching to Dashboard tab, ensure freshest dashboard overview
+  // Refresh data when switching main views
   useEffect(() => {
     if (currentTab === 'dashboard') {
       loadDashboardData();
@@ -119,8 +161,10 @@ export default function App() {
     try {
       if (editingTransaction) {
         await api.updateTransaction(editingTransaction.id, formData);
+        toast.success('Lançamento atualizado com sucesso!');
       } else {
         await api.createTransaction(formData);
+        toast.success('Novo lançamento registrado!');
       }
       await Promise.all([loadDashboardData(), loadTransactions()]);
     } catch (err) {
@@ -130,29 +174,43 @@ export default function App() {
   };
 
   const handleDeleteTransaction = async (id) => {
+    const ok = await confirm({
+      title: 'Excluir lançamento?',
+      message: 'Esta ação removerá o lançamento permanentemente do histórico.',
+      confirmLabel: 'Excluir',
+      variant: 'danger',
+    });
+    if (!ok) return false;
+
     try {
       await api.deleteTransaction(id);
-      // Wait for both dashboard and transactions list to refresh with fresh DB state
       await Promise.all([loadDashboardData(), loadTransactions()]);
+      toast.success('Lançamento excluído.');
+      return true;
     } catch (err) {
       console.error('Erro ao excluir transação:', err);
-      alert('Erro ao excluir: ' + (err.message || 'Verifique o servidor'));
+      toast.error('Erro ao excluir: ' + (err.message || 'Verifique o servidor'));
+      return false;
     }
   };
 
   const handleClearAllTransactions = async () => {
-    const confirmed = window.confirm(
-      'Tem certeza de que deseja apagar todas as transações do banco de dados?\n\nO banco ficará completamente vazio para você importar seu extrato bancário.'
-    );
+    const confirmed = await confirm({
+      title: 'Esvaziar todas as transações?',
+      message:
+        'Todas as transações serão apagadas do banco de dados local. Suas categorias e regras determinísticas serão mantidas.',
+      confirmLabel: 'Sim, esvaziar livro',
+      variant: 'danger',
+    });
     if (!confirmed) return;
 
     try {
       const res = await api.clearAllTransactions();
       await Promise.all([loadDashboardData(), loadTransactions()]);
-      alert(res?.message || 'Banco de dados esvaziado com sucesso! Agora você pode importar seu extrato.');
+      toast.success(res?.message || 'Livro-razão esvaziado com sucesso!');
     } catch (err) {
       console.error('Erro ao limpar banco de dados:', err);
-      alert('Erro ao esvaziar banco de dados: ' + (err.message || 'Verifique o servidor'));
+      toast.error('Erro ao esvaziar livro-razão: ' + (err.message || 'Verifique o servidor'));
     }
   };
 
@@ -166,6 +224,90 @@ export default function App() {
     setIsModalOpen(true);
   };
 
+  // Handlers for Recurrences
+  const handleOpenNewRecurrence = (prefill = null) => {
+    setEditingRecurrence(null);
+    setRecurringPrefill(prefill);
+    setIsRecurringModalOpen(true);
+  };
+
+  const handleOpenEditRecurrence = (rec) => {
+    setEditingRecurrence(rec);
+    setRecurringPrefill(null);
+    setIsRecurringModalOpen(true);
+  };
+
+  const handleSaveRecurrence = async (payload, id) => {
+    if (id) {
+      await api.updateRecurrence(id, payload);
+      toast.success('Compromisso recorrente atualizado!');
+    } else {
+      await api.createRecurrence(payload);
+      toast.success('Compromisso recorrente cadastrado!');
+    }
+    await Promise.all([loadDashboardData(), loadTransactions()]);
+  };
+
+  const handleDeleteRecurrence = async (recOrId) => {
+    const targetId = typeof recOrId === 'object' ? recOrId?.id : recOrId;
+    if (!targetId) return false;
+    await api.deleteRecurrence(targetId);
+    toast.success('Compromisso recorrente excluído.');
+    await Promise.all([loadDashboardData(), loadTransactions()]);
+    return true;
+  };
+
+  const handleConfirmUpcomingRecurrence = async (occ) => {
+    try {
+      await api.confirmRecurrenceOccurrence(occ.recurring_id, {
+        period: occ.period,
+        actualAmount: occ.expected_amount,
+        date: occ.due_date,
+        paymentMethod: occ.payment_method,
+      });
+      toast.success(`"${occ.title}" confirmado e lançado no livro-razão!`);
+      await Promise.all([loadDashboardData(), loadTransactions()]);
+    } catch (err) {
+      toast.error(err.message || 'Erro ao confirmar recorrência.');
+    }
+  };
+
+  const handleConvertTxToRecurring = (tx) => {
+    const dayNum = Number((tx.date || '').split('-')[2]) || 15;
+    handleOpenNewRecurrence({
+      title: tx.description,
+      description: tx.description,
+      type: tx.type,
+      sub_type: tx.sub_type || 'REGULAR',
+      amount: tx.amount,
+      frequency: 'MONTHLY',
+      day_of_month: dayNum,
+      category_id: tx.category_id || '',
+      payment_method: tx.payment_method || 'PIX',
+      date: tx.date,
+    });
+  };
+
+  const handleFilterUncategorizedFromDashboard = () => {
+    setTxFilters((prev) => ({
+      ...prev,
+      uncategorized: true,
+      category_id: 'uncategorized',
+      month: selectedMonth,
+    }));
+    setCurrentTab('transactions');
+  };
+
+  const handleAutoCategorizeFromDashboard = async () => {
+    try {
+      const res = await api.reprocessUncategorized();
+      toast.smart(res.message || `${res.categorized_count} lançamento(s) categorizados!`);
+      await Promise.all([loadDashboardData(), loadTransactions()]);
+    } catch (err) {
+      toast.error(err.message || 'Erro ao auto-categorizar lançamentos.');
+    }
+  };
+
   // Handlers for Category CRUD
   const handleSaveCategory = async (formData, id) => {
     if (id) {
@@ -173,93 +315,135 @@ export default function App() {
     } else {
       await api.createCategory(formData);
     }
-    await Promise.all([loadCategories(), loadDashboardData(), loadTransactions()]);
+    await refreshAllData();
   };
 
   const handleDeleteCategory = async (id) => {
     await api.deleteCategory(id);
-    await Promise.all([loadCategories(), loadDashboardData(), loadTransactions()]);
+    await refreshAllData();
   };
 
   const handleImportSuccess = async (result) => {
     await Promise.all([loadDashboardData(), loadTransactions()]);
-    alert(result?.message || 'Extrato bancário importado com sucesso!');
+    toast.success(result?.message || 'Extrato bancário importado com sucesso!');
   };
 
+  const pendingRecurrencesCount = (dashboardData?.upcoming_recurrences || []).filter(
+    (o) => o.status !== 'PAID' && o.status !== 'SKIPPED'
+  ).length;
+
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F19] text-slate-800 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200">
-      {/* Sticky Slim Navbar */}
+    <div className="min-h-screen bg-canvas text-ink flex flex-col font-sans transition-colors duration-200">
+      {/* Sidebar + Sticky Top Editorial Masthead */}
       <Navbar
         currentTab={currentTab}
         setCurrentTab={setCurrentTab}
         darkMode={darkMode}
         setDarkMode={setDarkMode}
+        privacyMode={privacyMode}
+        setPrivacyMode={handleTogglePrivacy}
+        sidebarCollapsed={sidebarCollapsed}
+        setSidebarCollapsed={handleSetSidebarCollapsed}
         selectedMonth={selectedMonth}
         setSelectedMonth={setSelectedMonth}
         onOpenNewTransaction={handleOpenNew}
+        onOpenNewRecurrence={() => handleOpenNewRecurrence(null)}
         onOpenImport={() => setIsImportModalOpen(true)}
+        uncategorizedCount={dashboardData?.uncategorized_count || 0}
+        pendingRecurrencesCount={pendingRecurrencesCount}
       />
 
-      {/* Main Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-        {loading ? (
-          <div className="flex flex-col items-center justify-center min-h-[50vh] space-y-3">
-            <div className="w-10 h-10 border-3 border-emerald-500/20 border-t-emerald-500 rounded-full animate-spin" />
-            <p className="text-xs text-slate-400 font-medium">Carregando dados financeiros...</p>
-          </div>
-        ) : (
-          <>
-            {currentTab === 'dashboard' && (
-              <div className="space-y-6">
-                <SummaryCards data={dashboardData} />
-                <ChartsSection 
-                  data={dashboardData} 
-                  onSelectTab={setCurrentTab}
+      {/* Main Container aligned with Desktop Sidebar */}
+      <div className={`flex-1 flex flex-col transition-all duration-200 ${sidebarCollapsed ? 'lg:pl-16' : 'lg:pl-60'}`}>
+        <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+          {loading ? (
+            <div className="flex flex-col items-center justify-center min-h-[50vh] space-y-3">
+              <div className="w-5 h-5 border-2 border-line border-t-ink rounded-full animate-spin" />
+              <p className="font-mono text-[11px] uppercase tracking-widest text-ink-muted">
+                Carregando livro-razão...
+              </p>
+            </div>
+          ) : (
+            <>
+              {currentTab === 'dashboard' && (
+                <div className="space-y-5">
+                  <SummaryCards
+                    data={dashboardData}
+                    onNavigateTab={(tab, opts) => {
+                      if (opts?.uncategorized) {
+                        handleFilterUncategorizedFromDashboard();
+                      } else {
+                        setCurrentTab(tab);
+                      }
+                    }}
+                    onAutoCategorize={handleAutoCategorizeFromDashboard}
+                  />
+                  <ChartsSection
+                    data={dashboardData}
+                    onSelectTab={setCurrentTab}
+                    onEditTransaction={handleOpenEdit}
+                    onConfirmRecurrence={handleConfirmUpcomingRecurrence}
+                    onOpenNewRecurrence={() => handleOpenNewRecurrence(null)}
+                  />
+                </div>
+              )}
+
+              {currentTab === 'transactions' && (
+                <TransactionsView
+                  transactions={transactions}
+                  categories={categories}
+                  filters={txFilters}
+                  setFilters={setTxFilters}
                   onEditTransaction={handleOpenEdit}
+                  onDeleteTransaction={handleDeleteTransaction}
+                  onClearAllTransactions={handleClearAllTransactions}
+                  onOpenNewTransaction={handleOpenNew}
+                  onOpenImport={() => setIsImportModalOpen(true)}
+                  onConvertToRecurring={handleConvertTxToRecurring}
+                  onRefreshData={() => Promise.all([loadDashboardData(), loadTransactions()])}
                 />
-              </div>
-            )}
+              )}
 
-            {currentTab === 'transactions' && (
-              <TransactionsView
-                transactions={transactions}
-                categories={categories}
-                filters={txFilters}
-                setFilters={setTxFilters}
-                onEditTransaction={handleOpenEdit}
-                onDeleteTransaction={handleDeleteTransaction}
-                onClearAllTransactions={handleClearAllTransactions}
-                onOpenNewTransaction={handleOpenNew}
-                onOpenImport={() => setIsImportModalOpen(true)}
-              />
-            )}
+              {currentTab === 'recurrences' && (
+                <RecurrencesView
+                  selectedMonth={selectedMonth}
+                  categories={categories}
+                  onOpenNewRecurrence={handleOpenNewRecurrence}
+                  onEditRecurrence={handleOpenEditRecurrence}
+                  onRefreshGlobal={() => Promise.all([loadDashboardData(), loadTransactions()])}
+                />
+              )}
 
-            {currentTab === 'budgets' && (
-              <BudgetingView 
-                selectedMonth={selectedMonth}
-                categories={categories}
-                onRefreshNeeded={() => Promise.all([loadDashboardData(), loadTransactions()])}
-              />
-            )}
+              {currentTab === 'budgets' && (
+                <BudgetingView
+                  selectedMonth={selectedMonth}
+                  categories={categories}
+                  onRefreshNeeded={() => Promise.all([loadDashboardData(), loadTransactions()])}
+                />
+              )}
 
-            {currentTab === 'categories' && (
-              <CategoriesView
-                categories={categories}
-                onSaveCategory={handleSaveCategory}
-                onDeleteCategory={handleDeleteCategory}
-              />
-            )}
+              {currentTab === 'categories' && (
+                <CategoriesView
+                  categories={categories}
+                  onSaveCategory={handleSaveCategory}
+                  onDeleteCategory={handleDeleteCategory}
+                  onRefreshNeeded={() => Promise.all([loadDashboardData(), loadTransactions()])}
+                />
+              )}
 
-            {currentTab === 'projections' && (
-              <InflationModule />
-            )}
+              {currentTab === 'projections' && <InflationModule />}
 
-            {currentTab === 'emergency_fund' && (
-              <EmergencyFundCalculator />
-            )}
-          </>
-        )}
-      </main>
+              {currentTab === 'emergency_fund' && <EmergencyFundCalculator />}
+            </>
+          )}
+        </main>
+
+        {/* Architectural Footer */}
+        <footer className="border-t border-line py-3 px-6 flex flex-col sm:flex-row items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-wider text-ink-muted">
+          <span>FINFLOW · LIVRO-RAZÃO PESSOAL</span>
+          <span>ARMAZENAMENTO 100% LOCAL · SQLITE</span>
+        </footer>
+      </div>
 
       {/* Modal for Creating/Editing Transactions */}
       <TransactionModal
@@ -267,8 +451,20 @@ export default function App() {
         onClose={() => setIsModalOpen(false)}
         onSave={handleSaveTransaction}
         onDelete={handleDeleteTransaction}
+        onConvertToRecurring={handleConvertTxToRecurring}
         categories={categories}
         editingTx={editingTransaction}
+      />
+
+      {/* Modal for Creating/Editing Recurrences */}
+      <RecurringModal
+        isOpen={isRecurringModalOpen}
+        onClose={() => setIsRecurringModalOpen(false)}
+        onSave={handleSaveRecurrence}
+        onDelete={handleDeleteRecurrence}
+        categories={categories}
+        editingItem={editingRecurrence}
+        initialPrefill={recurringPrefill}
       />
 
       {/* Modal for Importing Bank Statements (OFX / CSV) */}
@@ -278,11 +474,14 @@ export default function App() {
         categories={categories}
         onSuccess={handleImportSuccess}
       />
-
-      {/* Footer */}
-      <footer className="border-t border-slate-200/60 dark:border-slate-800/60 py-4 text-center text-xs text-slate-400">
-        <p>FinFlow • Sistema de Controle Financeiro Pessoal Local & Projeção Inflacionária (SQLite)</p>
-      </footer>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <UIFeedbackProvider>
+      <AppContent />
+    </UIFeedbackProvider>
   );
 }

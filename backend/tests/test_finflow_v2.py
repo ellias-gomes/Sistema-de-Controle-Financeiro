@@ -1,0 +1,267 @@
+import unittest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from backend.app.database import Base, ensure_schema_migrations, engine as prod_engine
+from backend.app import models, schemas, crud
+from backend.app.seed import DEFAULT_CATEGORIES
+from backend.app.services.categorizer import (
+    clean_bank_description,
+    compute_similarity,
+    CategorizationEngine,
+    assign_similarity_clusters,
+    learn_or_update_rule,
+)
+from backend.app.services.statement_parser import process_statement_file
+from backend.app.services.recurrences import (
+    compute_equivalent_amounts,
+    get_month_occurrences,
+    get_recurrences_month_summary,
+    detect_recurring_candidates,
+)
+from backend.app.routers.recurrences import (
+    create_recurrence,
+    confirm_recurrence_occurrence,
+    skip_recurrence_occurrence,
+)
+
+
+class TestFinFlowV2Backend(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=self.engine)
+        ensure_schema_migrations(self.engine)
+        self.SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
+        self.db = self.SessionLocal()
+
+        # Seed default categories
+        self.cat_map = {}
+        for cdata in DEFAULT_CATEGORIES:
+            cat = models.Category(**cdata)
+            self.db.add(cat)
+            self.db.flush()
+            self.cat_map[cat.name] = cat.id
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close()
+        self.engine.dispose()
+
+    def test_01_production_db_migration_and_category_delete_preserves_transactions(self):
+        # Verify prod_engine migration runs cleanly
+        ensure_schema_migrations(prod_engine)
+
+        # Create a category and a transaction, then delete category
+        cat = crud.create_category(
+            self.db,
+            schemas.CategoryCreate(name="Temp Categoria", type="EXPENSE", color="#123456", icon="Tag", is_essential=False)
+        )
+        tx = crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Compra Teste",
+                amount=50.0,
+                date="2026-11-10",
+                type="EXPENSE",
+                category_id=cat.id
+            )
+        )
+        self.assertEqual(tx.category_id, cat.id)
+        self.assertEqual(tx.normalized_description, "compra teste")
+
+        # Delete category -> transaction must survive with category_id=None
+        deleted = crud.delete_category(self.db, cat.id)
+        self.assertTrue(deleted)
+
+        surviving_tx = crud.get_transaction(self.db, tx.id)
+        self.assertIsNotNone(surviving_tx)
+        self.assertIsNone(surviving_tx.category_id)
+
+    def test_02_bank_description_cleaning_and_similarity_engine(self):
+        cleaned = clean_bank_description("PIX ENVIADO - Maria Clara Maquiagem 15/10 *4829")
+        self.assertIn("maria clara maquiagem", cleaned)
+
+        cleaned_drogasil = clean_bank_description("COMPRA CARTAO *1234 DROGASIL 05/10")
+        self.assertEqual(cleaned_drogasil, "drogasil")
+
+        # Seed a historical categorized transaction
+        saude_id = self.cat_map["Saúde & Farmácia"]
+        crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Drogasil Filial 42",
+                amount=89.90,
+                date="2026-10-05",
+                type="EXPENSE",
+                category_id=saude_id,
+            )
+        )
+
+        # Engine should match a noisy statement line by historical similarity
+        engine = CategorizationEngine(self.db)
+        pred = engine.predict("COMPRA NO DEBITO *9912 DROGASIL 12/11", "EXPENSE", 92.00)
+        self.assertEqual(pred["category_id"], saude_id)
+        self.assertEqual(pred["source"], "SIMILARITY")
+        self.assertGreaterEqual(pred["confidence"], 0.85)
+
+        # Learn a user rule and verify it takes Tier-1 priority (confidence=1.0, source=RULE)
+        compras_id = self.cat_map["Compras Pessoais"]
+        learn_or_update_rule(
+            self.db,
+            description="PIX ENVIADO ANA BEATRIZ",
+            tx_type="EXPENSE",
+            category_id=compras_id,
+        )
+        engine_with_rule = CategorizationEngine(self.db)
+        pred_rule = engine_with_rule.predict("PIX ENVIADO - ANA BEATRIZ 15/11", "EXPENSE", 100.0)
+        self.assertEqual(pred_rule["category_id"], compras_id)
+        self.assertEqual(pred_rule["source"], "RULE")
+        self.assertEqual(pred_rule["confidence"], 1.0)
+
+    def test_03_duplicate_detection_avoids_pix_prefix_false_positives(self):
+        # Insert an existing PIX transaction on 2026-11-10 for R$ 100.00 to JOAO SILVA
+        crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="PIX ENVIADO - JOAO SILVA",
+                amount=100.0,
+                date="2026-11-10",
+                type="EXPENSE",
+                category_id=self.cat_map["Outros Gastos"],
+            )
+        )
+
+        # Parse a CSV statement with TWO transactions on 2026-11-10 for R$ 100.00:
+        # 1) PIX ENVIADO - JOAO SILVA (true duplicate)
+        # 2) PIX ENVIADO - MARIA CLARA (different recipient, NOT a duplicate!)
+        csv_content = (
+            "Data;Descricao;Valor\n"
+            "10/11/2026;PIX ENVIADO - JOAO SILVA;-100,00\n"
+            "10/11/2026;PIX ENVIADO - MARIA CLARA;-100,00\n"
+        )
+        parsed = process_statement_file(csv_content.encode("utf-8"), "extrato.csv", self.db)
+        self.assertEqual(len(parsed), 2)
+        self.assertTrue(parsed[0]["is_duplicate"])
+        self.assertFalse(parsed[1]["is_duplicate"])
+
+    def test_04_recurring_cost_day_15_lifecycle_and_statement_reconciliation(self):
+        compras_id = self.cat_map["Compras Pessoais"]
+
+        # Create the recurring item: R$ 100 every 15th for girlfriend's makeup
+        rec_out = create_recurrence(
+            schemas.RecurringItemCreate(
+                title="Maquiagem da Namorada",
+                description="PIX Namorada Maquiagem",
+                match_keywords="maria clara, maquiagem, namorada",
+                amount=100.0,
+                is_variable_amount=False,
+                type="EXPENSE",
+                sub_type="REGULAR",
+                category_id=compras_id,
+                payment_method="PIX",
+                kind="FIXED_PERSONAL",
+                frequency="MONTHLY",
+                day_of_month=15,
+                start_date="2026-01-01",
+            ),
+            db=self.db,
+        )
+        self.assertEqual(rec_out.monthly_equivalent, 100.0)
+        self.assertEqual(rec_out.annualized_amount, 1200.0)
+
+        # Verify occurrence in 2026-11
+        summary_nov = get_recurrences_month_summary(self.db, "2026-11")
+        self.assertEqual(summary_nov["total_fixed_expenses"], 100.0)
+        self.assertEqual(summary_nov["pending_expenses"], 100.0)
+        self.assertEqual(len(summary_nov["occurrences"]), 1)
+        self.assertEqual(summary_nov["occurrences"][0]["due_date"], "2026-11-15")
+
+        # Confirm occurrence for 2026-11 -> should create Transaction and mark PAID
+        tx_confirmed = confirm_recurrence_occurrence(
+            rec_id=rec_out.id,
+            payload=schemas.RecurrenceConfirmRequest(period="2026-11", date="2026-11-15", actual_amount=100.0),
+            db=self.db,
+        )
+        self.assertEqual(tx_confirmed.recurring_id, rec_out.id)
+        self.assertEqual(tx_confirmed.amount, 100.0)
+
+        summary_nov_after = get_recurrences_month_summary(self.db, "2026-11")
+        self.assertEqual(summary_nov_after["paid_expenses"], 100.0)
+        self.assertEqual(summary_nov_after["pending_expenses"], 0.0)
+        self.assertEqual(summary_nov_after["occurrences"][0]["status"], "PAID")
+
+        # Test skipping 2026-12
+        skip_recurrence_occurrence(
+            rec_id=rec_out.id,
+            payload=schemas.RecurrenceSkipRequest(period="2026-12", reason="Presente de Natal antecipado"),
+            db=self.db,
+        )
+        summary_dec = get_recurrences_month_summary(self.db, "2026-12")
+        self.assertEqual(summary_dec["occurrences"][0]["status"], "SKIPPED")
+        self.assertEqual(summary_dec["pending_expenses"], 0.0)
+
+        # Test statement reconciliation for 2026-10 (unpaid month)
+        csv_oct = (
+            "Data;Descricao;Valor\n"
+            "15/10/2026;PIX ENVIADO - MARIA CLARA MAQUIAGEM;-100,00\n"
+        )
+        parsed_oct = process_statement_file(csv_oct.encode("utf-8"), "outubro.csv", self.db)
+        self.assertEqual(len(parsed_oct), 1)
+        self.assertEqual(parsed_oct[0]["recurring_id"], rec_out.id)
+        self.assertEqual(parsed_oct[0]["recurring_period"], "2026-10")
+        self.assertEqual(parsed_oct[0]["category_id"], compras_id)
+        self.assertEqual(parsed_oct[0]["categorization_source"], "RECURRING")
+
+    def test_05_dashboard_overview_safe_to_spend_and_50_30_20(self):
+        # Add income R$ 5000 in 2026-11
+        crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Salário Mensal",
+                amount=5000.0,
+                date="2026-11-05",
+                type="INCOME",
+                sub_type="SALARY",
+                category_id=self.cat_map["Salário Mensal"],
+            )
+        )
+        # Add essential expense R$ 2000
+        crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Aluguel",
+                amount=2000.0,
+                date="2026-11-06",
+                type="EXPENSE",
+                category_id=self.cat_map["Moradia & Contas"],
+            )
+        )
+        # Add pending recurring expense R$ 100 on 2026-11-15
+        create_recurrence(
+            schemas.RecurringItemCreate(
+                title="Maquiagem Namorada",
+                amount=100.0,
+                type="EXPENSE",
+                category_id=self.cat_map["Compras Pessoais"],
+                kind="FIXED_PERSONAL",
+                frequency="MONTHLY",
+                day_of_month=15,
+                start_date="2026-01-01",
+            ),
+            db=self.db,
+        )
+
+        overview = crud.get_dashboard_overview(self.db, target_month="2026-11")
+        self.assertEqual(overview.month_income, 5000.0)
+        self.assertEqual(overview.month_expense, 2000.0)
+        self.assertEqual(overview.month_net, 3000.0)
+        self.assertEqual(overview.pending_recurring_expenses, 100.0)
+        # Safe-to-spend = 5000 - 2000 (realized) - 100 (pending recurring) = 2900
+        self.assertEqual(overview.safe_to_spend, 2900.0)
+        self.assertEqual(overview.projected_month_net, 2900.0)
+        self.assertEqual(overview.rule_50_30_20.essential_pct, 40.0)
+        self.assertEqual(len(overview.upcoming_recurrences), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,8 +1,8 @@
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 import os
 
-# SQLite database stored locally in backend/financeiro.db or root directory
+# SQLite database stored locally in backend/financeiro.db
 DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "financeiro.db")
 SQLALCHEMY_DATABASE_URL = f"sqlite:///{DB_PATH}"
 
@@ -26,5 +26,55 @@ def get_db():
     db = SessionLocal()
     try:
         yield db
+    finally:
+        db.close()
+
+
+def ensure_schema_migrations(target_engine=None):
+    """
+    Idempotent schema migration helper for SQLite.
+    Ensures new columns added to existing tables (such as `transactions`) are created
+    without losing existing data in `financeiro.db`, and backfills `normalized_description`.
+    """
+    eng = target_engine or engine
+    Base.metadata.create_all(bind=eng)
+
+    with eng.begin() as conn:
+        # Inspect columns of `transactions`
+        rows = conn.execute(text("PRAGMA table_info(transactions)")).fetchall()
+        existing_cols = {row[1] for row in rows}
+
+        migrations = [
+            ("normalized_description", "VARCHAR(255)"),
+            ("external_id", "VARCHAR(120)"),
+            ("categorization_source", "VARCHAR(30) DEFAULT 'MANUAL'"),
+            ("categorization_confidence", "FLOAT"),
+            ("recurring_id", "INTEGER REFERENCES recurring_items(id) ON DELETE SET NULL"),
+            ("recurring_period", "VARCHAR(20)"),
+        ]
+
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(text(f"ALTER TABLE transactions ADD COLUMN {col_name} {col_def}"))
+
+        # Create helpful indexes if not present
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_transactions_normalized_description ON transactions (normalized_description)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_transactions_recurring_id ON transactions (recurring_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_transactions_external_id ON transactions (external_id)"))
+
+    # Backfill normalized_description for existing transactions where it is NULL
+    from .services.categorizer import clean_bank_description
+    from .models import Transaction
+
+    SessionTesting = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    db = SessionTesting()
+    try:
+        unnormalized = db.query(Transaction).filter(Transaction.normalized_description.is_(None)).all()
+        if unnormalized:
+            for tx in unnormalized:
+                tx.normalized_description = clean_bank_description(tx.description)
+                if not tx.categorization_source:
+                    tx.categorization_source = "MANUAL"
+            db.commit()
     finally:
         db.close()

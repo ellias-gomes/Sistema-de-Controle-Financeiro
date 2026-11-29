@@ -1,30 +1,28 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  Target, 
-  AlertTriangle, 
-  CheckCircle2, 
-  TrendingDown, 
-  TrendingUp, 
-  Plus, 
-  Edit3, 
-  Trash2, 
-  Search, 
-  Filter, 
-  PieChart, 
-  Flame,
-  Check,
-  X
+import {
+  Target,
+  AlertTriangle,
+  CheckCircle2,
+  Plus,
+  Edit3,
+  Trash2,
+  Search,
+  Repeat,
+  X,
 } from 'lucide-react';
 import { formatCurrency } from '../utils/formatters';
 import { api } from '../api';
+import { CategoryMark } from '../utils/categoryIcons';
+import { useUIFeedback } from './ToastProvider';
 
 export default function BudgetingView({ selectedMonth, categories, onRefreshNeeded }) {
+  const { toast, confirm } = useUIFeedback();
   const [budgetOverview, setBudgetOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState('all'); // 'all', 'budgeted', 'warning', 'exceeded'
-  
+
   // Edit limit modal state
   const [editingCategory, setEditingCategory] = useState(null);
   const [inputLimit, setInputLimit] = useState('');
@@ -38,7 +36,7 @@ export default function BudgetingView({ selectedMonth, categories, onRefreshNeed
       setBudgetOverview(data);
     } catch (err) {
       console.error('Erro ao carregar orçamentos:', err);
-      setError(err.message || 'Falha ao buscar orçamentos.');
+      setError(err.message || 'Falha ao buscar tetos de gastos.');
     } finally {
       setLoading(false);
     }
@@ -57,40 +55,46 @@ export default function BudgetingView({ selectedMonth, categories, onRefreshNeed
     if (!editingCategory) return;
     const num = parseFloat(inputLimit.replace(',', '.'));
     if (isNaN(num) || num <= 0) {
-      alert('Por favor, informe um valor de teto mensal positivo.');
+      toast.warning('Por favor, informe um valor de teto mensal positivo.');
       return;
     }
 
     setSavingLimit(true);
     try {
       await api.setCategoryBudget(editingCategory.category_id, num);
+      toast.success(`Teto de ${editingCategory.category_name} salvo com sucesso!`);
       setEditingCategory(null);
       await loadBudgetSummary();
       if (onRefreshNeeded) onRefreshNeeded();
     } catch (err) {
-      alert('Erro ao salvar orçamento: ' + err.message);
+      toast.error('Erro ao salvar orçamento: ' + err.message);
     } finally {
       setSavingLimit(false);
     }
   };
 
-  const handleDeleteBudget = async (categoryId) => {
-    if (!window.confirm('Deseja realmente remover o teto orçamentário desta categoria?')) {
-      return;
-    }
+  const handleDeleteBudget = async (item) => {
+    const ok = await confirm({
+      title: 'Remover teto orçamentário?',
+      message: `Deseja realmente remover o limite mensal de gastos da categoria "${item.category_name}"?`,
+      confirmLabel: 'Remover Teto',
+      variant: 'danger',
+    });
+    if (!ok) return;
+
     try {
-      await api.deleteCategoryBudget(categoryId);
+      await api.deleteCategoryBudget(item.category_id);
+      toast.info(`Teto removido de ${item.category_name}.`);
       await loadBudgetSummary();
       if (onRefreshNeeded) onRefreshNeeded();
     } catch (err) {
-      alert('Erro ao remover orçamento: ' + err.message);
+      toast.error('Erro ao remover orçamento: ' + err.message);
     }
   };
 
   const items = budgetOverview?.items || [];
-  
-  // Filtering
-  const filteredItems = items.filter(item => {
+
+  const filteredItems = items.filter((item) => {
     const matchSearch = item.category_name.toLowerCase().includes(search.toLowerCase());
     if (!matchSearch) return false;
 
@@ -101,241 +105,231 @@ export default function BudgetingView({ selectedMonth, categories, onRefreshNeed
   });
 
   return (
-    <div className="space-y-6 animate-in fade-in duration-200">
-      
-      {/* Top Banner & Highlights */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center space-x-2">
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
-              <Target className="w-6 h-6 text-emerald-500" />
-              Metas de Economia & Orçamento Teto
-            </h1>
-            <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-              Budgeting
-            </span>
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Defina limites máximos de gastos por categoria e acompanhe o consumo em tempo real para evitar estouros.
-          </p>
+    <div className="space-y-5">
+      {error && (
+        <div className="border border-danger/40 bg-danger-soft text-danger rounded-md px-4 py-3 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+          <span>{error}</span>
         </div>
-      </div>
+      )}
 
-      {/* Summary KPI Cards */}
+      {/* 4-Cell Swiss Summary Strip */}
       {budgetOverview && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Total Budgeted */}
-          <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-xs">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-xs font-medium">Orçamento Total Estipulado</span>
-              <Target className="w-4 h-4 text-emerald-500" />
+        <div className="ledger-strip grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="p-4 sm:p-5 border-b lg:border-b-0 sm:border-r border-line flex flex-col justify-between">
+            <div>
+              <span className="ledger-label block mb-2">01 / TETO ESTIPULADO</span>
+              <div className="font-mono text-2xl font-semibold text-ink tabular-nums">
+                {formatCurrency(budgetOverview.total_budgeted)}
+              </div>
             </div>
-            <div className="text-xl font-bold text-slate-900 dark:text-white">
-              {formatCurrency(budgetOverview.total_budgeted)}
-            </div>
-            <span className="text-[11px] text-slate-400 mt-1 block">
-              {budgetOverview.categories_with_budget} categorias com teto ativo
+            <span className="font-mono text-[10px] text-ink-muted mt-3 pt-2.5 border-t border-line block uppercase tracking-wider">
+              {budgetOverview.categories_with_budget} categorias com limite
             </span>
           </div>
 
-          {/* Total Spent in Budgeted */}
-          <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-xs">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-xs font-medium">Consumido no Mês</span>
-              <TrendingDown className="w-4 h-4 text-rose-500" />
+          <div className="p-4 sm:p-5 border-b lg:border-b-0 lg:border-r border-line flex flex-col justify-between">
+            <div>
+              <span className="ledger-label block mb-2">02 / CONSUMIDO + PREVISTO</span>
+              <div className="font-mono text-2xl font-semibold text-ink tabular-nums">
+                {formatCurrency(budgetOverview.total_spent_budgeted)}
+              </div>
             </div>
-            <div className="text-xl font-bold text-slate-900 dark:text-white">
-              {formatCurrency(budgetOverview.total_spent_budgeted)}
-            </div>
-            <div className="flex items-center gap-1 text-[11px] font-semibold mt-1">
-              <span className={budgetOverview.overall_percentage >= 100 ? 'text-rose-600' : 'text-slate-500'}>
-                {budgetOverview.overall_percentage}% do teto consumido
+            <div className="mt-3 pt-2.5 border-t border-line font-mono text-[10px] tabular-nums flex items-center justify-between gap-2">
+              <span
+                className={
+                  budgetOverview.overall_percentage >= 100
+                    ? 'text-danger font-semibold'
+                    : 'text-ink-muted'
+                }
+              >
+                {budgetOverview.overall_percentage}% DO TETO
               </span>
-            </div>
-          </div>
-
-          {/* Remaining Budget */}
-          <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-xs">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-xs font-medium">Saldo Disponível / Economia</span>
-              <TrendingUp className="w-4 h-4 text-teal-500" />
-            </div>
-            <div className={`text-xl font-bold ${budgetOverview.total_remaining_budgeted >= 0 ? 'text-teal-600 dark:text-teal-400' : 'text-rose-600 dark:text-rose-400'}`}>
-              {formatCurrency(budgetOverview.total_remaining_budgeted)}
-            </div>
-            <span className="text-[11px] text-slate-400 mt-1 block">
-              {budgetOverview.total_remaining_budgeted >= 0 ? 'Dentro do planejado' : 'Estouro orçamentário'}
-            </span>
-          </div>
-
-          {/* Alerts Card */}
-          <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-xs">
-            <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 mb-2">
-              <span className="text-xs font-medium">Situação de Alertas</span>
-              <AlertTriangle className="w-4 h-4 text-amber-500" />
-            </div>
-            <div className="flex items-center gap-2 mt-1">
-              {budgetOverview.categories_exceeded > 0 ? (
-                <span className="px-2 py-0.5 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-bold">
-                  {budgetOverview.categories_exceeded} estourada(s)
-                </span>
-              ) : null}
-              {budgetOverview.categories_warning > 0 ? (
-                <span className="px-2 py-0.5 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs font-bold">
-                  {budgetOverview.categories_warning} em atenção
-                </span>
-              ) : null}
-              {budgetOverview.categories_exceeded === 0 && budgetOverview.categories_warning === 0 && (
-                <span className="px-2 py-0.5 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-xs font-bold flex items-center gap-1">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> 100% Controlado
+              {budgetOverview.total_committed_recurring > 0 && (
+                <span className="text-ink-secondary">
+                  +{formatCurrency(budgetOverview.total_committed_recurring)} fixo
                 </span>
               )}
             </div>
-            <span className="text-[11px] text-slate-400 mt-1.5 block">Monitoramento em tempo real</span>
+          </div>
+
+          <div className="p-4 sm:p-5 border-b sm:border-b-0 sm:border-r border-line flex flex-col justify-between">
+            <div>
+              <span className="ledger-label block mb-2">03 / MARGEM DISPONÍVEL</span>
+              <div
+                className={`font-mono text-2xl font-semibold tabular-nums ${
+                  budgetOverview.total_remaining_budgeted >= 0 ? 'text-ledger' : 'text-danger'
+                }`}
+              >
+                {formatCurrency(budgetOverview.total_remaining_budgeted)}
+              </div>
+            </div>
+            <span className="font-mono text-[10px] uppercase tracking-wider text-ink-muted mt-3 pt-2.5 border-t border-line block">
+              {budgetOverview.total_remaining_budgeted >= 0
+                ? 'Dentro do planejado'
+                : 'Estouro orçamentário'}
+            </span>
+          </div>
+
+          <div className="p-4 sm:p-5 flex flex-col justify-between">
+            <div>
+              <span className="ledger-label block mb-2">04 / SITUAÇÃO DOS TETOS</span>
+              <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                {budgetOverview.categories_exceeded > 0 && (
+                  <span className="stamp border-danger/40 bg-danger-soft text-danger tabular-nums">
+                    {budgetOverview.categories_exceeded} ESTOURADA(S)
+                  </span>
+                )}
+                {budgetOverview.categories_warning > 0 && (
+                  <span className="stamp border-warn/40 bg-warn-soft text-warn tabular-nums">
+                    {budgetOverview.categories_warning} ATENÇÃO
+                  </span>
+                )}
+                {budgetOverview.categories_exceeded === 0 &&
+                  budgetOverview.categories_warning === 0 && (
+                    <span className="stamp border-ledger/40 bg-ledger-soft text-ledger">
+                      <CheckCircle2 className="w-3 h-3" /> 100% CONTROLADO
+                    </span>
+                  )}
+              </div>
+            </div>
+            <span className="font-mono text-[10px] uppercase tracking-wider text-ink-muted mt-3 pt-2.5 border-t border-line block">
+              Monitoramento do mês
+            </span>
           </div>
         </div>
       )}
 
-      {/* Filter and Search Bar */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-xs">
-        {/* Search */}
+      {/* Filter & Search Bar */}
+      <div className="ledger-panel p-3 flex flex-col sm:flex-row items-center justify-between gap-3">
         <div className="relative w-full sm:w-72">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-ink-muted" />
           <input
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Buscar categoria..."
-            className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 rounded-xl text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+            placeholder="Filtrar categoria..."
+            className="ledger-input w-full pl-8"
           />
         </div>
 
-        {/* Filter Pills */}
-        <div className="flex items-center space-x-1.5 w-full sm:w-auto overflow-x-auto pb-1 sm:pb-0">
-          <button
-            onClick={() => setFilterMode('all')}
-            className={`px-3 py-1 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
-              filterMode === 'all'
-                ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
-            }`}
-          >
-            Todas ({items.length})
-          </button>
-          <button
-            onClick={() => setFilterMode('budgeted')}
-            className={`px-3 py-1 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
-              filterMode === 'budgeted'
-                ? 'bg-emerald-600 text-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
-            }`}
-          >
-            Com Teto ({items.filter(i => i.is_budget_set).length})
-          </button>
-          <button
-            onClick={() => setFilterMode('warning')}
-            className={`px-3 py-1 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
-              filterMode === 'warning'
-                ? 'bg-amber-600 text-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
-            }`}
-          >
-            Atenção ≥ 80% ({items.filter(i => i.status === 'warning').length})
-          </button>
-          <button
-            onClick={() => setFilterMode('exceeded')}
-            className={`px-3 py-1 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
-              filterMode === 'exceeded'
-                ? 'bg-rose-600 text-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
-            }`}
-          >
-            Estouradas ({items.filter(i => i.status === 'exceeded').length})
-          </button>
+        <div className="flex items-center gap-1.5 w-full sm:w-auto overflow-x-auto pb-1 sm:pb-0 no-scrollbar">
+          {[
+            { id: 'all', label: `Todas (${items.length})` },
+            { id: 'budgeted', label: `Com Teto (${items.filter((i) => i.is_budget_set).length})` },
+            {
+              id: 'warning',
+              label: `Atenção ≥80% (${items.filter((i) => i.status === 'warning').length})`,
+            },
+            {
+              id: 'exceeded',
+              label: `Estouradas (${items.filter((i) => i.status === 'exceeded').length})`,
+            },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setFilterMode(tab.id)}
+              className={`h-7 px-2.5 rounded-[5px] text-xs font-medium whitespace-nowrap border transition-colors ${
+                filterMode === tab.id
+                  ? 'bg-ink text-ink-inverse border-ink font-semibold'
+                  : 'bg-surface text-ink-secondary border-line hover:bg-subtle hover:text-ink'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
       </div>
 
       {/* Categories Budget Cards Grid */}
       {loading ? (
-        <div className="flex flex-col items-center justify-center p-12 space-y-3">
-          <div className="w-8 h-8 border-3 border-emerald-500/20 border-t-emerald-500 rounded-full animate-spin" />
-          <p className="text-xs text-slate-400 font-medium">Carregando tetos orçamentários...</p>
+        <div className="ledger-panel p-12 text-center space-y-2">
+          <div className="w-5 h-5 border-2 border-line border-t-ink rounded-full animate-spin mx-auto" />
+          <p className="font-mono text-[11px] uppercase tracking-wider text-ink-muted">
+            Carregando tetos orçamentários...
+          </p>
         </div>
       ) : filteredItems.length === 0 ? (
-        <div className="p-12 text-center bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800">
-          <Target className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
-          <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">Nenhuma categoria encontrada</p>
-          <p className="text-xs text-slate-400 mt-1">Ajuste os filtros ou adicione um teto orçamentário para suas categorias.</p>
+        <div className="ledger-panel p-12 text-center space-y-2">
+          <Target className="w-8 h-8 text-ink-muted mx-auto" />
+          <p className="font-serif text-base font-medium text-ink">Nenhuma categoria encontrada</p>
+          <p className="text-xs text-ink-muted">
+            Ajuste os filtros ou defina um teto mensal para suas categorias.
+          </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {filteredItems.map(item => {
+          {filteredItems.map((item) => {
             const hasBudget = item.is_budget_set;
             const pct = item.percentage_used;
             const isExceeded = item.status === 'exceeded';
             const isWarning = item.status === 'warning';
+            const committed = item.committed_recurring || 0;
 
-            // Progress bar color dynamic classes
-            let barColor = 'bg-emerald-500';
-            let badgeBg = 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400';
-            let statusText = 'Normal';
+            let barColor = 'bg-ledger';
+            let stampStyle = 'border-ledger/40 bg-ledger-soft text-ledger';
+            let statusText = 'NORMAL';
 
             if (isExceeded) {
-              barColor = 'bg-rose-500 animate-pulse';
-              badgeBg = 'bg-rose-500/10 text-rose-600 dark:text-rose-400';
-              statusText = 'Estourado!';
+              barColor = 'bg-danger';
+              stampStyle = 'border-danger/40 bg-danger-soft text-danger';
+              statusText = 'EXCEDIDO';
             } else if (isWarning) {
-              barColor = 'bg-amber-500';
-              badgeBg = 'bg-amber-500/10 text-amber-600 dark:text-amber-400';
-              statusText = 'Atenção';
+              barColor = 'bg-warn';
+              stampStyle = 'border-warn/40 bg-warn-soft text-warn';
+              statusText = 'ATENÇÃO';
             }
 
             return (
-              <div 
+              <div
                 key={item.category_id}
-                className={`p-4 rounded-2xl bg-white dark:bg-slate-900 border transition-all duration-150 ${
-                  isExceeded 
-                    ? 'border-rose-500/30 dark:border-rose-500/30 shadow-xs' 
-                    : isWarning 
-                    ? 'border-amber-500/30 dark:border-amber-500/30 shadow-xs' 
-                    : 'border-slate-200/80 dark:border-slate-800'
+                className={`ledger-panel p-4 transition-colors ${
+                  isExceeded
+                    ? 'border-danger/50'
+                    : isWarning
+                    ? 'border-warn/50'
+                    : ''
                 }`}
               >
                 {/* Header */}
                 <div className="flex items-start justify-between gap-3 mb-3">
-                  <div className="flex items-center space-x-2.5">
-                    <div 
-                      className="w-3.5 h-3.5 rounded-full flex-shrink-0"
-                      style={{ backgroundColor: item.color }}
-                    />
-                    <div>
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                        {item.category_name}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <CategoryMark name={item.icon} color={item.color} />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <h3 className="text-sm font-semibold text-ink truncate">
+                          {item.category_name}
+                        </h3>
                         {item.is_essential && (
-                          <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
-                            Essencial
+                          <span className="stamp border-line bg-subtle text-ink-muted">
+                            ESSENCIAL
                           </span>
                         )}
-                      </h3>
-                      <span className="text-[11px] text-slate-400 block mt-0.5">
-                        {hasBudget ? `Teto mensal de ${formatCurrency(item.monthly_limit)}` : 'Sem teto definido'}
+                      </div>
+                      <span className="font-mono text-[10px] text-ink-muted block mt-0.5 tabular-nums">
+                        {hasBudget
+                          ? `TETO ${formatCurrency(item.monthly_limit)}/MÊS`
+                          : 'SEM TETO DEFINIDO'}
                       </span>
                     </div>
                   </div>
 
-                  <div className="flex items-center space-x-1">
+                  <div className="flex items-center gap-1 flex-shrink-0">
                     <button
+                      type="button"
                       onClick={() => handleOpenEdit(item)}
-                      title={hasBudget ? "Alterar Teto" : "Definir Teto"}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                      title={hasBudget ? 'Alterar Teto' : 'Definir Teto'}
+                      className="p-1.5 rounded-[4px] text-ink-muted hover:text-ink hover:bg-subtle transition-colors"
                     >
                       <Edit3 className="w-3.5 h-3.5" />
                     </button>
                     {hasBudget && (
                       <button
-                        onClick={() => handleDeleteBudget(item.category_id)}
+                        type="button"
+                        onClick={() => handleDeleteBudget(item)}
                         title="Remover Teto"
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/20 transition-colors"
+                        className="p-1.5 rounded-[4px] text-ink-muted hover:text-danger hover:bg-danger-soft transition-colors"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -347,57 +341,67 @@ export default function BudgetingView({ selectedMonth, categories, onRefreshNeed
                   <>
                     {/* Spending Metrics */}
                     <div className="flex items-baseline justify-between mb-2">
-                      <div className="flex items-baseline space-x-1.5">
-                        <span className="text-base font-bold text-slate-900 dark:text-white">
+                      <div className="flex items-baseline gap-1.5 font-mono tabular-nums">
+                        <span className="text-base font-semibold text-ink">
                           {formatCurrency(item.current_spent)}
                         </span>
-                        <span className="text-xs text-slate-400">
+                        <span className="text-xs text-ink-muted">
                           / {formatCurrency(item.monthly_limit)}
                         </span>
                       </div>
 
-                      <div className="flex items-center space-x-2">
-                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${badgeBg}`}>
-                          {statusText} ({pct}%)
-                        </span>
-                      </div>
+                      <span className={`stamp tabular-nums ${stampStyle}`}>
+                        {statusText} ({pct}%)
+                      </span>
                     </div>
 
-                    {/* Progress Bar */}
-                    <div className="w-full h-2.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden mb-2 relative">
-                      <div 
-                        className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                    {/* Precision Progress Bar */}
+                    <div className="w-full h-2 rounded-[2px] bg-subtle overflow-hidden mb-2.5 flex">
+                      <div
+                        className={`h-full transition-all duration-300 ${barColor}`}
                         style={{ width: `${Math.min(pct, 100)}%` }}
                       />
                     </div>
 
                     {/* Footer Info */}
-                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="flex items-center justify-between font-mono text-[11px] text-ink-secondary tabular-nums">
                       <span>
                         {isExceeded ? (
-                          <span className="text-rose-600 dark:text-rose-400 font-semibold flex items-center gap-1">
-                            <Flame className="w-3 h-3" />
-                            Excedido por {formatCurrency(Math.abs(item.remaining_amount))}
+                          <span className="text-danger font-semibold">
+                            EXCEDIDO EM {formatCurrency(Math.abs(item.remaining_amount))}
                           </span>
                         ) : (
                           <span>
-                            Resta <strong className="text-slate-700 dark:text-slate-300">{formatCurrency(item.remaining_amount)}</strong>
+                            RESTA <strong className="text-ink">{formatCurrency(item.remaining_amount)}</strong>
                           </span>
                         )}
                       </span>
-                      <span>{pct}% utilizado</span>
+                      {committed > 0 ? (
+                        <span className="inline-flex items-center gap-1 text-ink-secondary font-medium">
+                          <Repeat className="w-3 h-3" />
+                          +{formatCurrency(committed)} FIXO PREVISTO
+                        </span>
+                      ) : (
+                        <span className="text-ink-muted">{pct}% utilizado</span>
+                      )}
                     </div>
                   </>
                 ) : (
-                  <div className="pt-2 pb-1 flex items-center justify-between">
-                    <span className="text-xs text-slate-400">
-                      Gasto atual no mês: <strong className="text-slate-600 dark:text-slate-300">{formatCurrency(item.current_spent)}</strong>
-                    </span>
+                  <div className="pt-2.5 border-t border-line flex items-center justify-between gap-2">
+                    <div className="font-mono text-[11px] text-ink-muted tabular-nums">
+                      GASTO NO MÊS: <strong className="text-ink">{formatCurrency(item.current_spent)}</strong>
+                      {committed > 0 && (
+                        <span className="ml-2 text-ink-secondary">
+                          (+{formatCurrency(committed)} fixo)
+                        </span>
+                      )}
+                    </div>
                     <button
+                      type="button"
                       onClick={() => handleOpenEdit(item)}
-                      className="flex items-center space-x-1 px-3 py-1 rounded-xl text-xs font-semibold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 transition-colors"
+                      className="btn-hairline h-7 px-2.5 text-[11px]"
                     >
-                      <Plus className="w-3.5 h-3.5" />
+                      <Plus className="w-3 h-3" />
                       <span>Definir Teto</span>
                     </button>
                   </div>
@@ -410,30 +414,33 @@ export default function BudgetingView({ selectedMonth, categories, onRefreshNeed
 
       {/* Edit/Create Limit Modal */}
       {editingCategory && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-800 w-full max-w-sm p-5 space-y-4 animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Target className="w-4 h-4 text-emerald-500" />
-                Definir Limite de Gastos
-              </h3>
-              <button 
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]">
+          <div className="bg-surface border border-line-strong rounded-lg w-full max-w-sm p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between pb-3 border-b border-line">
+              <div>
+                <span className="ledger-label block">LIMITE ORÇAMENTÁRIO</span>
+                <h3 className="font-serif text-lg font-medium text-ink mt-0.5">
+                  Definir Teto Mensal
+                </h3>
+              </div>
+              <button
+                type="button"
                 onClick={() => setEditingCategory(null)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                className="p-1 rounded-[4px] text-ink-muted hover:text-ink hover:bg-subtle"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">
-                Categoria: <strong className="text-slate-800 dark:text-slate-200">{editingCategory.category_name}</strong>
+            <div className="space-y-2">
+              <p className="text-xs text-ink-secondary">
+                Categoria: <strong className="text-ink">{editingCategory.category_name}</strong>
               </p>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              <label className="ledger-label block pt-1">
                 Teto Máximo Mensal (R$)
               </label>
               <div className="relative">
-                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs font-semibold text-ink-muted">
                   R$
                 </span>
                 <input
@@ -442,21 +449,21 @@ export default function BudgetingView({ selectedMonth, categories, onRefreshNeed
                   min="1"
                   value={inputLimit}
                   onChange={(e) => setInputLimit(e.target.value)}
-                  placeholder="Ex: 800.00"
+                  placeholder="800.00"
                   autoFocus
-                  className="w-full pl-9 pr-3 py-2 text-sm font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  className="ledger-input w-full pl-9 font-mono font-semibold tabular-nums"
                 />
               </div>
-              <span className="text-[11px] text-slate-400 mt-1 block">
-                O FinFlow avisará visualmente caso os gastos atinjam 80% e 100% desse limite.
-              </span>
+              <p className="text-[11px] text-ink-muted leading-relaxed">
+                O painel sinalizará visualmente ao atingir 80% e 100% deste teto.
+              </p>
             </div>
 
-            <div className="flex items-center justify-end space-x-2 pt-2">
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-line">
               <button
                 type="button"
                 onClick={() => setEditingCategory(null)}
-                className="px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                className="btn-hairline"
               >
                 Cancelar
               </button>
@@ -464,7 +471,7 @@ export default function BudgetingView({ selectedMonth, categories, onRefreshNeed
                 type="button"
                 onClick={handleSaveBudget}
                 disabled={savingLimit}
-                className="px-4 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm transition-all"
+                className="btn-ink"
               >
                 {savingLimit ? 'Salvando...' : 'Salvar Teto'}
               </button>
@@ -472,7 +479,6 @@ export default function BudgetingView({ selectedMonth, categories, onRefreshNeed
           </div>
         </div>
       )}
-
     </div>
   );
 }

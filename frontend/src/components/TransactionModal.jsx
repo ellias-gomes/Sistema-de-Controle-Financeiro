@@ -1,9 +1,22 @@
 import React, { useState, useEffect } from 'react';
-import { X, ArrowDownLeft, ArrowUpRight, DollarSign, Calendar, Tag, CreditCard, AlignLeft, Trash2 } from 'lucide-react';
+import {
+  X,
+  ArrowDownLeft,
+  ArrowUpRight,
+  Trash2,
+  Repeat,
+} from 'lucide-react';
+import { api } from '../api';
 
-export default function TransactionModal({ isOpen, onClose, onSave, onDelete, categories, editingTx }) {
-  if (!isOpen) return null;
-
+export default function TransactionModal({
+  isOpen,
+  onClose,
+  onSave,
+  onDelete,
+  onConvertToRecurring,
+  categories,
+  editingTx,
+}) {
   const today = new Date().toISOString().split('T')[0];
 
   const [formData, setFormData] = useState({
@@ -15,12 +28,15 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
     category_id: '',
     payment_method: 'PIX',
     notes: '',
+    learn_rule: false,
   });
 
+  const [suggestion, setSuggestion] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
+    if (!isOpen) return;
     if (editingTx) {
       setFormData({
         description: editingTx.description || '',
@@ -31,6 +47,7 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
         category_id: editingTx.category_id || '',
         payment_method: editingTx.payment_method || 'PIX',
         notes: editingTx.notes || '',
+        learn_rule: false,
       });
     } else {
       setFormData({
@@ -42,10 +59,43 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
         category_id: '',
         payment_method: 'PIX',
         notes: '',
+        learn_rule: true,
       });
     }
+    setSuggestion(null);
     setError('');
   }, [editingTx, isOpen]);
+
+  // Debounced live category suggestion based on description similarity/rules
+  useEffect(() => {
+    if (!isOpen) return;
+    const desc = formData.description.trim();
+    if (!desc || desc.length < 3) {
+      setSuggestion(null);
+      return;
+    }
+
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.suggestCategory({
+          description: desc,
+          type: formData.type,
+          amount: formData.amount ? parseFloat(formData.amount) : null,
+        });
+        if (res && res.category_id && Number(res.category_id) !== Number(formData.category_id)) {
+          setSuggestion(res);
+        } else {
+          setSuggestion(null);
+        }
+      } catch {
+        setSuggestion(null);
+      }
+    }, 280);
+
+    return () => clearTimeout(timer);
+  }, [formData.description, formData.type, formData.amount, isOpen]);
+
+  if (!isOpen) return null;
 
   const filteredCategories = categories.filter((c) => c.type === formData.type);
 
@@ -67,86 +117,89 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
         ...formData,
         amount: parseFloat(formData.amount),
         category_id: formData.category_id ? Number(formData.category_id) : null,
+        learn_rule: Boolean(formData.learn_rule && formData.category_id),
       });
       onClose();
     } catch (err) {
-      setError(err.message || 'Erro ao salvar transação');
+      setError(err.message || 'Erro ao salvar lançamento');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm transition-opacity">
-      <div className="bg-white dark:bg-[#1E293B] rounded-3xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 transition-all transform animate-in fade-in zoom-in-95 duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]">
+      <div className="bg-surface border border-line-strong rounded-lg max-w-lg w-full p-5 sm:p-6 shadow-2xl max-h-[92vh] overflow-y-auto">
         {/* Header */}
-        <div className="flex items-center justify-between pb-4 border-b border-slate-100 dark:border-slate-800">
-          <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-            {editingTx ? 'Editar Transação' : 'Nova Transação'}
-          </h3>
+        <div className="flex items-start justify-between pb-3.5 border-b border-line">
+          <div>
+            <span className="ledger-label block">LIVRO-RAZÃO</span>
+            <h3 className="font-serif text-xl font-medium text-ink mt-0.5">
+              {editingTx ? 'Editar Lançamento' : 'Novo Lançamento'}
+            </h3>
+          </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-1 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="p-1.5 rounded-[4px] text-ink-muted hover:text-ink hover:bg-subtle transition-colors"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
         {error && (
-          <div className="mt-4 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs font-medium border border-rose-200 dark:border-rose-900/50">
+          <div className="mt-4 p-3 rounded-[5px] bg-danger-soft border border-danger/30 text-danger text-xs font-medium">
             {error}
           </div>
         )}
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-4">
-          {/* Tipo (Receita vs Despesa) Switch */}
-          <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 dark:bg-slate-900/60 rounded-2xl">
+          {/* Expense vs Income Switch */}
+          <div className="grid grid-cols-2 p-0.5 bg-subtle border border-line rounded-[6px]">
             <button
               type="button"
               onClick={() => {
-                setFormData(prev => ({ 
-                  ...prev, 
-                  type: 'EXPENSE', 
-                  sub_type: 'REGULAR', 
-                  category_id: '' 
+                setFormData((prev) => ({
+                  ...prev,
+                  type: 'EXPENSE',
+                  sub_type: 'REGULAR',
+                  category_id: '',
                 }));
               }}
-              className={`flex items-center justify-center space-x-2 py-2 rounded-xl text-xs font-bold transition-all ${
+              className={`h-8 flex items-center justify-center gap-1.5 rounded-[4px] text-xs font-semibold transition-colors ${
                 formData.type === 'EXPENSE'
-                  ? 'bg-rose-500 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                  ? 'bg-ink text-ink-inverse'
+                  : 'text-ink-secondary hover:text-ink'
               }`}
             >
-              <ArrowUpRight className="w-4 h-4" />
-              <span>Despesa</span>
+              <ArrowUpRight className="w-3.5 h-3.5" />
+              <span>Saída / Despesa</span>
             </button>
             <button
               type="button"
               onClick={() => {
-                setFormData(prev => ({ 
-                  ...prev, 
-                  type: 'INCOME', 
-                  sub_type: 'SALARY', 
-                  category_id: '' 
+                setFormData((prev) => ({
+                  ...prev,
+                  type: 'INCOME',
+                  sub_type: 'SALARY',
+                  category_id: '',
                 }));
               }}
-              className={`flex items-center justify-center space-x-2 py-2 rounded-xl text-xs font-bold transition-all ${
+              className={`h-8 flex items-center justify-center gap-1.5 rounded-[4px] text-xs font-semibold transition-colors ${
                 formData.type === 'INCOME'
-                  ? 'bg-emerald-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                  ? 'bg-ledger text-white'
+                  : 'text-ink-secondary hover:text-ink'
               }`}
             >
-              <ArrowDownLeft className="w-4 h-4" />
-              <span>Receita / Entrada</span>
+              <ArrowDownLeft className="w-3.5 h-3.5" />
+              <span>Entrada / Receita</span>
             </button>
           </div>
 
-          {/* Subtype for Income (Salário, Adiantamento, Renda Extra) */}
+          {/* Subtype for Income */}
           {formData.type === 'INCOME' && (
             <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1.5">
-                Tipo de Entrada
-              </label>
+              <label className="ledger-label block mb-1.5">Tipo de Entrada</label>
               <div className="grid grid-cols-3 gap-2">
                 {[
                   { id: 'SALARY', label: 'Salário' },
@@ -156,11 +209,11 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setFormData(prev => ({ ...prev, sub_type: item.id }))}
-                    className={`py-1.5 px-2 rounded-xl text-xs font-medium border text-center transition-all ${
+                    onClick={() => setFormData((prev) => ({ ...prev, sub_type: item.id }))}
+                    className={`h-8 px-2 rounded-[5px] text-xs border text-center transition-colors ${
                       formData.sub_type === item.id
-                        ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-bold'
-                        : 'border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-400 hover:border-slate-300'
+                        ? 'border-ledger bg-ledger-soft text-ledger font-semibold'
+                        : 'border-line bg-surface text-ink-secondary hover:bg-subtle hover:text-ink font-medium'
                     }`}
                   >
                     {item.label}
@@ -173,25 +226,21 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
           {/* Description & Amount */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                Descrição *
-              </label>
+              <label className="ledger-label block mb-1.5">Descrição *</label>
               <input
                 type="text"
                 required
-                placeholder="Ex: Mercado semanal, Salário..."
+                placeholder="Ex: Mercado semanal, PIX..."
                 value={formData.description}
-                onChange={(e) => setFormData(prev => ({ ...prev, description: e.target.value }))}
-                className="w-full px-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                onChange={(e) => setFormData((prev) => ({ ...prev, description: e.target.value }))}
+                className="ledger-input w-full"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                Valor (R$) *
-              </label>
+              <label className="ledger-label block mb-1.5">Valor (R$) *</label>
               <div className="relative">
-                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                <span className="absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs font-medium text-ink-muted">
                   R$
                 </span>
                 <input
@@ -200,8 +249,8 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
                   required
                   placeholder="0,00"
                   value={formData.amount}
-                  onChange={(e) => setFormData(prev => ({ ...prev, amount: e.target.value }))}
-                  className="w-full pl-9 pr-3 py-2 text-sm font-semibold rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                  onChange={(e) => setFormData((prev) => ({ ...prev, amount: e.target.value }))}
+                  className="ledger-input w-full pl-9 font-mono font-semibold tabular-nums"
                 />
               </div>
             </div>
@@ -210,46 +259,68 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
           {/* Date & Category */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                Data *
-              </label>
+              <label className="ledger-label block mb-1.5">Data *</label>
               <input
                 type="date"
                 required
                 value={formData.date}
-                onChange={(e) => setFormData(prev => ({ ...prev, date: e.target.value }))}
-                className="w-full px-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                onChange={(e) => setFormData((prev) => ({ ...prev, date: e.target.value }))}
+                className="ledger-input w-full font-mono tabular-nums"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                Categoria
-              </label>
+              <label className="ledger-label block mb-1.5">Categoria</label>
               <select
                 value={formData.category_id}
-                onChange={(e) => setFormData(prev => ({ ...prev, category_id: e.target.value }))}
-                className="w-full px-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                onChange={(e) => {
+                  setFormData((prev) => ({ ...prev, category_id: e.target.value }));
+                  setSuggestion(null);
+                }}
+                className="ledger-input w-full"
               >
                 <option value="">Selecione uma categoria</option>
                 {filteredCategories.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name} {c.is_essential ? '★ (Essencial)' : ''}
+                    {c.name} {c.is_essential ? '(Essencial)' : ''}
                   </option>
                 ))}
               </select>
             </div>
           </div>
 
+          {/* Live Suggestion Strip */}
+          {suggestion && (
+            <div className="border border-line-strong bg-subtle rounded-[5px] px-3 py-2 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="stamp border-line-strong bg-surface text-ink flex-shrink-0">
+                  SUGESTÃO
+                </span>
+                <span className="text-ink-secondary truncate">
+                  <strong className="text-ink font-semibold">{suggestion.category_name}</strong>{' '}
+                  <span className="text-ink-muted">({suggestion.reason})</span>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setFormData((prev) => ({ ...prev, category_id: suggestion.category_id }));
+                  setSuggestion(null);
+                }}
+                className="btn-ink h-7 px-2.5 flex-shrink-0"
+              >
+                Aplicar
+              </button>
+            </div>
+          )}
+
           {/* Payment Method */}
           <div>
-            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-              Forma de Pagamento
-            </label>
+            <label className="ledger-label block mb-1.5">Meio de Pagamento</label>
             <select
               value={formData.payment_method}
-              onChange={(e) => setFormData(prev => ({ ...prev, payment_method: e.target.value }))}
-              className="w-full px-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+              onChange={(e) => setFormData((prev) => ({ ...prev, payment_method: e.target.value }))}
+              className="ledger-input w-full"
             >
               <option value="PIX">PIX</option>
               <option value="Cartão de Crédito">Cartão de Crédito</option>
@@ -263,37 +334,73 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
 
           {/* Notes */}
           <div>
-            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-              Notas / Observações (Opcional)
-            </label>
+            <label className="ledger-label block mb-1.5">Notas / Observações</label>
             <textarea
               rows={2}
-              placeholder="Ex: Compra parcelada 2/5, reembolso do trabalho..."
+              placeholder="Ex: Compra parcelada 2/5, reembolso..."
               value={formData.notes}
-              onChange={(e) => setFormData(prev => ({ ...prev, notes: e.target.value }))}
-              className="w-full px-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 resize-none"
+              onChange={(e) => setFormData((prev) => ({ ...prev, notes: e.target.value }))}
+              className="w-full px-3 py-2 text-xs bg-surface border border-line rounded-[5px] text-ink placeholder:text-ink-muted focus:outline-none focus:border-ink resize-none transition-colors"
             />
           </div>
 
-          {/* Submit Actions */}
-          <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800">
+          {/* Learn Rule & Convert to Recurring */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
+            {formData.category_id ? (
+              <label className="inline-flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={formData.learn_rule}
+                  onChange={(e) => setFormData((prev) => ({ ...prev, learn_rule: e.target.checked }))}
+                  className="rounded accent-[var(--ink-primary)]"
+                />
+                <span>Memorizar categoria para descrições parecidas</span>
+              </label>
+            ) : (
+              <span />
+            )}
+
+            {onConvertToRecurring && formData.description && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onConvertToRecurring({
+                    title: formData.description,
+                    description: formData.description,
+                    amount: formData.amount,
+                    type: formData.type,
+                    sub_type: formData.sub_type,
+                    category_id: formData.category_id,
+                    payment_method: formData.payment_method,
+                    date: formData.date,
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-ink-secondary hover:text-ink underline"
+              >
+                <Repeat className="w-3 h-3" />
+                <span>Tornar compromisso fixo →</span>
+              </button>
+            )}
+          </div>
+
+          {/* Footer */}
+          <div className="flex items-center justify-between pt-3.5 border-t border-line">
             <div>
               {editingTx && onDelete && (
                 <button
                   type="button"
                   disabled={loading}
                   onClick={async () => {
-                    if (window.confirm(`Tem certeza que deseja excluir "${editingTx.description}"?`)) {
-                      setLoading(true);
-                      try {
-                        await onDelete(editingTx.id);
-                        onClose();
-                      } finally {
-                        setLoading(false);
-                      }
+                    setLoading(true);
+                    try {
+                      const deleted = await onDelete(editingTx.id);
+                      if (deleted !== false) onClose();
+                    } finally {
+                      setLoading(false);
                     }
                   }}
-                  className="flex items-center space-x-1 px-3 py-2 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
+                  className="btn-danger-ghost"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Excluir</span>
@@ -301,21 +408,21 @@ export default function TransactionModal({ isOpen, onClose, onSave, onDelete, ca
               )}
             </div>
 
-            <div className="flex items-center space-x-2">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={onClose}
                 disabled={loading}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                className="btn-hairline"
               >
                 Cancelar
               </button>
-              <button
-                type="submit"
-                disabled={loading}
-                className="px-5 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm shadow-emerald-600/30 transition-all active:scale-[0.98] disabled:opacity-50"
-              >
-                {loading ? 'Salvando...' : editingTx ? 'Atualizar Transação' : 'Adicionar Transação'}
+              <button type="submit" disabled={loading} className="btn-ink">
+                {loading
+                  ? 'Salvando...'
+                  : editingTx
+                  ? 'Atualizar Lançamento'
+                  : 'Salvar Lançamento'}
               </button>
             </div>
           </div>

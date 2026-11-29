@@ -1,28 +1,90 @@
-import React, { useState } from 'react';
-import { Plus, Edit3, Trash2, ShieldCheck, Tag, Info, Check, X } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import {
+  Plus,
+  Edit3,
+  Trash2,
+  Check,
+  X,
+  RefreshCw,
+  ToggleLeft,
+  ToggleRight,
+} from 'lucide-react';
+import CategoryIcon, {
+  AVAILABLE_CATEGORY_ICONS,
+  CategoryDot,
+  CategoryMark,
+} from '../utils/categoryIcons';
+import { api } from '../api';
+import { useUIFeedback } from './ToastProvider';
 
 const PRESET_COLORS = [
-  '#10B981', '#3B82F6', '#8B5CF6', '#EC4899', 
-  '#F59E0B', '#EF4444', '#06B6D4', '#F97316', 
-  '#84CC16', '#6366F1', '#14B8A6', '#64748B'
+  '#0F6A4B',
+  '#2554C7',
+  '#B93829',
+  '#B87D1E',
+  '#7A3E65',
+  '#1F6E7A',
+  '#556B2F',
+  '#C2593F',
+  '#4F46E5',
+  '#0D9488',
+  '#78716C',
+  '#27272A',
 ];
 
-export default function CategoriesView({ categories, onSaveCategory, onDeleteCategory }) {
+export default function CategoriesView({
+  categories,
+  onSaveCategory,
+  onDeleteCategory,
+  onRefreshNeeded,
+}) {
+  const { toast, confirm } = useUIFeedback();
+  const [section, setSection] = useState('categories'); // 'categories' | 'rules'
   const [activeTab, setActiveTab] = useState('EXPENSE');
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCategory, setEditingCategory] = useState(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
 
   const [formData, setFormData] = useState({
     name: '',
     type: 'EXPENSE',
-    color: '#10B981',
+    color: '#0F6A4B',
+    icon: 'Tag',
     is_essential: false,
   });
-
   const [error, setError] = useState('');
 
+  // Categorization Rules state
+  const [rules, setRules] = useState([]);
+  const [loadingRules, setLoadingRules] = useState(false);
+  const [ruleModalOpen, setRuleModalOpen] = useState(false);
+  const [reprocessing, setReprocessing] = useState(false);
+  const [ruleForm, setRuleForm] = useState({
+    pattern: '',
+    match_type: 'CONTAINS',
+    category_id: '',
+    type_filter: '',
+    priority: 15,
+  });
+
   const filtered = categories.filter((c) => c.type === activeTab);
+
+  const loadRules = async () => {
+    setLoadingRules(true);
+    try {
+      const data = await api.getCategorizationRules();
+      setRules(data || []);
+    } catch (err) {
+      toast.error(err.message || 'Erro ao carregar regras de categorização.');
+    } finally {
+      setLoadingRules(false);
+    }
+  };
+
+  useEffect(() => {
+    if (section === 'rules') {
+      loadRules();
+    }
+  }, [section]);
 
   const handleOpenModal = (cat = null) => {
     if (cat) {
@@ -31,6 +93,7 @@ export default function CategoriesView({ categories, onSaveCategory, onDeleteCat
         name: cat.name,
         type: cat.type,
         color: cat.color,
+        icon: cat.icon || 'Tag',
         is_essential: Boolean(cat.is_essential),
       });
     } else {
@@ -39,6 +102,7 @@ export default function CategoriesView({ categories, onSaveCategory, onDeleteCat
         name: '',
         type: activeTab,
         color: PRESET_COLORS[Math.floor(Math.random() * PRESET_COLORS.length)],
+        icon: 'Tag',
         is_essential: activeTab === 'EXPENSE',
       });
     }
@@ -56,199 +120,404 @@ export default function CategoriesView({ categories, onSaveCategory, onDeleteCat
     try {
       setError('');
       await onSaveCategory(formData, editingCategory?.id);
+      toast.success(editingCategory ? 'Categoria atualizada!' : 'Nova categoria criada!');
       setModalOpen(false);
     } catch (err) {
       setError(err.message || 'Erro ao salvar categoria');
     }
   };
 
+  const handleDeleteCategoryClick = async (cat) => {
+    const ok = await confirm({
+      title: `Excluir categoria "${cat.name}"?`,
+      message:
+        'As transações existentes vinculadas a esta categoria serão preservadas e ficarão como "Sem Categoria".',
+      confirmLabel: 'Excluir Categoria',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await onDeleteCategory(cat.id);
+      toast.success(`Categoria "${cat.name}" removida.`);
+    } catch (err) {
+      toast.error(err.message || 'Erro ao excluir categoria.');
+    }
+  };
+
+  const handleCreateRule = async (e) => {
+    e.preventDefault();
+    if (!ruleForm.pattern.trim() || !ruleForm.category_id) {
+      toast.warning('Informe o padrão de texto e selecione uma categoria.');
+      return;
+    }
+    try {
+      await api.createCategorizationRule({
+        pattern: ruleForm.pattern.trim(),
+        match_type: ruleForm.match_type,
+        category_id: Number(ruleForm.category_id),
+        type_filter: ruleForm.type_filter || null,
+        priority: Number(ruleForm.priority) || 10,
+        is_active: true,
+      });
+      toast.success('Regra automática criada com sucesso!');
+      setRuleModalOpen(false);
+      setRuleForm({
+        pattern: '',
+        match_type: 'CONTAINS',
+        category_id: '',
+        type_filter: '',
+        priority: 15,
+      });
+      await loadRules();
+    } catch (err) {
+      toast.error(err.message || 'Erro ao criar regra.');
+    }
+  };
+
+  const handleToggleRule = async (rule) => {
+    try {
+      await api.updateCategorizationRule(rule.id, { is_active: !rule.is_active });
+      await loadRules();
+      toast.info(
+        !rule.is_active ? `Regra "${rule.pattern}" ativada.` : `Regra "${rule.pattern}" pausada.`
+      );
+    } catch (err) {
+      toast.error(err.message || 'Erro ao atualizar regra.');
+    }
+  };
+
+  const handleDeleteRule = async (rule) => {
+    const ok = await confirm({
+      title: 'Remover regra automática?',
+      message: `Deseja excluir a regra "${rule.pattern}" → ${rule.category_name}?`,
+      confirmLabel: 'Excluir Regra',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await api.deleteCategorizationRule(rule.id);
+      await loadRules();
+      toast.success('Regra removida.');
+    } catch (err) {
+      toast.error(err.message || 'Erro ao remover regra.');
+    }
+  };
+
+  const handleReprocessUncategorized = async () => {
+    setReprocessing(true);
+    try {
+      const res = await api.reprocessUncategorized(0.6);
+      toast.success(
+        res.message || `${res.categorized_count} lançamentos categorizados automaticamente!`
+      );
+      if (onRefreshNeeded) onRefreshNeeded();
+    } catch (err) {
+      toast.error(err.message || 'Erro ao reprocessar lançamentos.');
+    } finally {
+      setReprocessing(false);
+    }
+  };
+
   return (
-    <div className="space-y-6">
-      {/* Top Banner & Explanation */}
-      <div className="bg-white dark:bg-[#1E293B] rounded-2xl p-5 border border-slate-200/70 dark:border-slate-800 shadow-soft dark:shadow-soft-dark flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-            Gestão de Categorias
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Personalize suas categorias de receitas e despesas com cores e marcação essencial
-          </p>
-        </div>
-
-        <div className="flex items-center space-x-2">
-          {/* Tabs for Expense / Income */}
-          <div className="flex bg-slate-100 dark:bg-slate-900/60 p-1 rounded-xl">
-            <button
-              onClick={() => setActiveTab('EXPENSE')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                activeTab === 'EXPENSE'
-                  ? 'bg-white dark:bg-slate-800 text-rose-600 dark:text-rose-400 shadow-sm'
-                  : 'text-slate-500 hover:text-slate-800 dark:hover:text-white'
-              }`}
-            >
-              Despesas
-            </button>
-            <button
-              onClick={() => setActiveTab('INCOME')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                activeTab === 'INCOME'
-                  ? 'bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-400 shadow-sm'
-                  : 'text-slate-500 hover:text-slate-800 dark:hover:text-white'
-              }`}
-            >
-              Receitas
-            </button>
-          </div>
-
+    <div className="space-y-5">
+      {/* Top Toolbar */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        {/* Section Switcher */}
+        <div className="inline-flex items-center bg-subtle p-0.5 rounded-[6px] border border-line w-fit">
           <button
-            onClick={() => handleOpenModal()}
-            className="flex items-center space-x-1 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm shadow-emerald-600/30 transition-all active:scale-[0.98]"
+            type="button"
+            onClick={() => setSection('categories')}
+            className={`h-7 px-3 rounded-[4px] text-xs transition-colors border ${
+              section === 'categories'
+                ? 'bg-surface text-ink border-line shadow-sm font-semibold'
+                : 'border-transparent text-ink-secondary hover:text-ink font-medium'
+            }`}
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Nova Categoria</span>
+            Categorias ({categories.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection('rules')}
+            className={`h-7 px-3 rounded-[4px] text-xs transition-colors border ${
+              section === 'rules'
+                ? 'bg-surface text-ink border-line shadow-sm font-semibold'
+                : 'border-transparent text-ink-secondary hover:text-ink font-medium'
+            }`}
+          >
+            Regras de Classificação
           </button>
         </div>
-      </div>
 
-      {/* Info Tip about Essential Categories */}
-      <div className="bg-amber-500/10 dark:bg-amber-950/20 border border-amber-500/20 rounded-2xl p-4 flex items-start space-x-3 text-xs text-amber-800 dark:text-amber-300">
-        <Info className="w-4 h-4 flex-shrink-0 mt-0.5" />
-        <div>
-          <span className="font-semibold">Como funciona a flag "Essencial"? </span>
-          Categorias marcadas com o selo <ShieldCheck className="w-3.5 h-3.5 inline text-amber-600" /> Essencial (como Alimentação, Moradia, Saúde) representam o seu <strong>custo de vida inegociável</strong>. O <em>Módulo de Estimativas de Inflação</em> utiliza esses dados para projetar o impacto de preços no que você realmente precisa para viver.
-        </div>
-      </div>
-
-      {/* Categories Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        {filtered.map((cat) => (
-          <div
-            key={cat.id}
-            className="bg-white dark:bg-[#1E293B] rounded-2xl p-4 border border-slate-200/70 dark:border-slate-800 shadow-soft dark:shadow-soft-dark flex items-center justify-between hover:border-slate-300 dark:hover:border-slate-700 transition-all group"
-          >
-            <div className="flex items-center space-x-3 truncate">
-              <span 
-                className="w-9 h-9 rounded-xl flex items-center justify-center font-bold text-white shadow-sm flex-shrink-0"
-                style={{ backgroundColor: cat.color }}
+        {/* Right Controls */}
+        {section === 'categories' ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center bg-subtle p-0.5 rounded-[6px] border border-line">
+              <button
+                type="button"
+                onClick={() => setActiveTab('EXPENSE')}
+                className={`h-7 px-3 rounded-[4px] text-xs transition-colors border ${
+                  activeTab === 'EXPENSE'
+                    ? 'bg-surface text-ink border-line shadow-sm font-semibold'
+                    : 'border-transparent text-ink-secondary hover:text-ink font-medium'
+                }`}
               >
-                <Tag className="w-4 h-4" />
-              </span>
-              <div className="truncate">
-                <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                  {cat.name}
-                </p>
-                <div className="flex items-center space-x-2 text-[11px] text-slate-400 mt-0.5">
-                  <span>{cat.type === 'INCOME' ? 'Receita' : 'Despesa'}</span>
-                  {cat.is_essential && (
-                    <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium">
-                      <ShieldCheck className="w-3 h-3" />
-                      Essencial
-                    </span>
-                  )}
+                Saídas ({categories.filter((c) => c.type === 'EXPENSE').length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('INCOME')}
+                className={`h-7 px-3 rounded-[4px] text-xs transition-colors border ${
+                  activeTab === 'INCOME'
+                    ? 'bg-surface text-ledger border-line shadow-sm font-semibold'
+                    : 'border-transparent text-ink-secondary hover:text-ink font-medium'
+                }`}
+              >
+                Entradas ({categories.filter((c) => c.type === 'INCOME').length})
+              </button>
+            </div>
+
+            <button type="button" onClick={() => handleOpenModal()} className="btn-ink">
+              <Plus className="w-3.5 h-3.5" />
+              <span>Nova Categoria</span>
+            </button>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleReprocessUncategorized}
+              disabled={reprocessing}
+              className="btn-hairline"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 text-ink-secondary ${reprocessing ? 'animate-spin' : ''}`}
+              />
+              <span>{reprocessing ? 'Classificando...' : 'Classificar Sem Categoria'}</span>
+            </button>
+            <button type="button" onClick={() => setRuleModalOpen(true)} className="btn-ink">
+              <Plus className="w-3.5 h-3.5" />
+              <span>Nova Regra</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {section === 'categories' ? (
+        <>
+          {/* Editorial Footnote on Essential Flag */}
+          <div className="border-l-2 border-ink bg-subtle/60 px-4 py-2.5 text-xs text-ink-secondary rounded-r-[4px] leading-relaxed">
+            <strong className="text-ink font-semibold">Classificação Essencial: </strong>
+            Categorias marcadas como <span className="font-mono text-[10px] uppercase border border-line bg-surface px-1 rounded-[2px] text-ink">ESSENCIAL</span> compõem a parcela de necessidades na regra 50/30/20 e calibram sua Reserva de Liquidez e Projeção Inflacionária.
+          </div>
+
+          {/* Categories Grid */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            {filtered.map((cat) => (
+              <div
+                key={cat.id}
+                className="ledger-panel p-3.5 flex items-center justify-between gap-3 hover:border-line-strong transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <CategoryMark name={cat.icon} color={cat.color} />
+                  <div className="min-w-0">
+                    <p className="text-xs sm:text-sm font-semibold text-ink truncate">{cat.name}</p>
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <span className="font-mono text-[10px] uppercase text-ink-muted">
+                        {cat.type === 'INCOME' ? 'Entrada' : 'Saída'}
+                      </span>
+                      {cat.is_essential && (
+                        <span className="font-mono text-[9px] uppercase tracking-wider border border-line bg-subtle px-1 rounded-[2px] text-ink-secondary">
+                          ESSENCIAL
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Actions */}
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenModal(cat)}
+                    title="Editar Categoria"
+                    className="p-1.5 rounded-[4px] text-ink-muted hover:text-ink hover:bg-subtle transition-colors"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteCategoryClick(cat)}
+                    title="Excluir Categoria"
+                    className="p-1.5 rounded-[4px] text-ink-muted hover:text-danger hover:bg-danger-soft transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
-            </div>
-
-            {/* Actions */}
-            <div className="flex items-center space-x-1 flex-shrink-0 ml-2">
-              <button
-                onClick={() => handleOpenModal(cat)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-              </button>
-
-              {confirmDeleteId === cat.id ? (
-                <div className="flex items-center space-x-1">
-                  <button
-                    onClick={() => {
-                      onDeleteCategory(cat.id);
-                      setConfirmDeleteId(null);
-                    }}
-                    className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-600 text-white"
-                  >
-                    Excluir
-                  </button>
-                  <button
-                    onClick={() => setConfirmDeleteId(null)}
-                    className="p-1 text-slate-400"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-              ) : (
-                <button
-                  onClick={() => setConfirmDeleteId(cat.id)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
+            ))}
           </div>
-        ))}
-      </div>
+        </>
+      ) : (
+        /* Deterministic Categorization Rules Section */
+        <div className="space-y-4">
+          <div className="border-l-2 border-ink bg-subtle/60 px-4 py-2.5 text-xs text-ink-secondary rounded-r-[4px] leading-relaxed">
+            <strong className="text-ink font-semibold">Regras Determinísticas & Histórico: </strong>
+            Ao categorizar um lançamento ou importar um extrato, o parser normaliza códigos bancários (datas, NSU, prefixos PIX) e registra os padrões abaixo para leitura instantânea.
+          </div>
+
+          <div className="ledger-strip">
+            {loadingRules ? (
+              <div className="p-10 text-center font-mono text-xs text-ink-muted">
+                Carregando regras de classificação...
+              </div>
+            ) : rules.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <p className="font-serif text-base font-medium text-ink">
+                  Nenhuma regra cadastrada
+                </p>
+                <p className="text-xs text-ink-muted max-w-md mx-auto">
+                  Crie uma regra manual (ex.: "UBER" → Transporte) ou categorize seus lançamentos no livro-razão para memorizar automaticamente.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-line bg-subtle font-mono text-[10px] font-medium text-ink-muted uppercase tracking-[0.12em]">
+                      <th className="py-2.5 px-4">Padrão</th>
+                      <th className="py-2.5 px-4">Modo de Busca</th>
+                      <th className="py-2.5 px-4">Categoria Destino</th>
+                      <th className="py-2.5 px-4 text-center">Aplicações</th>
+                      <th className="py-2.5 px-4 text-center">Status</th>
+                      <th className="py-2.5 px-4 text-right">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line text-xs">
+                    {rules.map((r) => (
+                      <tr key={r.id} className="hover:bg-subtle/60 transition-colors">
+                        <td className="py-2.5 px-4">
+                          <code className="font-mono text-xs font-medium bg-subtle px-2 py-0.5 rounded-[3px] border border-line text-ink">
+                            {r.pattern}
+                          </code>
+                        </td>
+                        <td className="py-2.5 px-4 text-ink-secondary">
+                          {r.match_type === 'CONTAINS' && 'Contém texto'}
+                          {r.match_type === 'EXACT' && 'Texto exato'}
+                          {r.match_type === 'STARTS_WITH' && 'Começa com'}
+                          {r.match_type === 'REGEX' && 'Expressão Regular'}
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <div className="inline-flex items-center gap-2 font-medium text-ink">
+                            <CategoryDot color={r.category_color || '#8A867E'} />
+                            <span>{r.category_name || 'Categoria'}</span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 text-center font-mono text-ink-secondary tabular-nums">
+                          {r.usage_count}x
+                        </td>
+                        <td className="py-2.5 px-4 text-center">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleRule(r)}
+                            className={`stamp cursor-pointer ${
+                              r.is_active
+                                ? 'border-ledger/40 bg-ledger-soft text-ledger'
+                                : 'border-line bg-subtle text-ink-muted'
+                            }`}
+                          >
+                            {r.is_active ? (
+                              <>
+                                <ToggleRight className="w-3.5 h-3.5" /> ATIVA
+                              </>
+                            ) : (
+                              <>
+                                <ToggleLeft className="w-3.5 h-3.5" /> PAUSADA
+                              </>
+                            )}
+                          </button>
+                        </td>
+                        <td className="py-2.5 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteRule(r)}
+                            className="p-1.5 rounded-[4px] text-ink-muted hover:text-danger hover:bg-danger-soft transition-colors"
+                            title="Excluir regra"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Modal Add / Edit Category */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-          <div className="bg-white dark:bg-[#1E293B] rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-              <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                {editingCategory ? 'Editar Categoria' : 'Nova Categoria'}
-              </h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]">
+          <div className="bg-surface border border-line-strong rounded-lg max-w-md w-full p-5 shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between pb-3 border-b border-line">
+              <div>
+                <span className="ledger-label block">PLANO DE CONTAS</span>
+                <h3 className="font-serif text-lg font-medium text-ink mt-0.5">
+                  {editingCategory ? 'Editar Categoria' : 'Nova Categoria'}
+                </h3>
+              </div>
               <button
+                type="button"
                 onClick={() => setModalOpen(false)}
-                className="p-1 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                className="p-1 rounded-[4px] text-ink-muted hover:text-ink hover:bg-subtle"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             {error && (
-              <div className="mt-3 p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-xs">
+              <div className="mt-3 p-2.5 rounded-[5px] bg-danger-soft border border-danger/30 text-danger text-xs">
                 {error}
               </div>
             )}
 
             <form onSubmit={handleSubmit} className="mt-4 space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  Nome da Categoria *
-                </label>
+                <label className="ledger-label block mb-1.5">Nome da Categoria *</label>
                 <input
                   type="text"
                   required
-                  placeholder="Ex: Farmácia, Combustível, Bônus..."
+                  placeholder="Ex: Farmácia, Combustível, Presentes..."
                   value={formData.name}
-                  onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/50"
+                  onChange={(e) => setFormData((prev) => ({ ...prev, name: e.target.value }))}
+                  className="ledger-input w-full"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  Tipo
-                </label>
-                <div className="grid grid-cols-2 gap-2">
+                <label className="ledger-label block mb-1.5">Natureza</label>
+                <div className="grid grid-cols-2 p-0.5 bg-subtle border border-line rounded-[6px]">
                   <button
                     type="button"
-                    onClick={() => setFormData(prev => ({ ...prev, type: 'EXPENSE' }))}
-                    className={`py-1.5 rounded-xl text-xs font-semibold border ${
+                    onClick={() => setFormData((prev) => ({ ...prev, type: 'EXPENSE' }))}
+                    className={`h-7 rounded-[4px] text-xs font-semibold transition-colors ${
                       formData.type === 'EXPENSE'
-                        ? 'border-rose-500 bg-rose-50 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                        ? 'bg-ink text-ink-inverse'
+                        : 'text-ink-secondary hover:text-ink'
                     }`}
                   >
                     Despesa
                   </button>
                   <button
                     type="button"
-                    onClick={() => setFormData(prev => ({ ...prev, type: 'INCOME', is_essential: false }))}
-                    className={`py-1.5 rounded-xl text-xs font-semibold border ${
+                    onClick={() =>
+                      setFormData((prev) => ({ ...prev, type: 'INCOME', is_essential: false }))
+                    }
+                    className={`h-7 rounded-[4px] text-xs font-semibold transition-colors ${
                       formData.type === 'INCOME'
-                        ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                        ? 'bg-ledger text-white'
+                        : 'text-ink-secondary hover:text-ink'
                     }`}
                   >
                     Receita
@@ -256,55 +525,166 @@ export default function CategoriesView({ categories, onSaveCategory, onDeleteCat
                 </div>
               </div>
 
+              {/* Icon Picker */}
+              <div>
+                <label className="ledger-label block mb-1.5">Símbolo</label>
+                <div className="grid grid-cols-6 gap-1.5 p-2 rounded-[5px] bg-subtle/60 border border-line max-h-36 overflow-y-auto">
+                  {AVAILABLE_CATEGORY_ICONS.map((item) => {
+                    const selected = formData.icon === item.name;
+                    return (
+                      <button
+                        key={item.name}
+                        type="button"
+                        onClick={() => setFormData((prev) => ({ ...prev, icon: item.name }))}
+                        title={item.label}
+                        className={`p-2 rounded-[4px] flex items-center justify-center transition-colors ${
+                          selected
+                            ? 'bg-ink text-ink-inverse'
+                            : 'text-ink-secondary hover:bg-subtle hover:text-ink'
+                        }`}
+                      >
+                        <CategoryIcon name={item.name} className="w-4 h-4" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Color Presets */}
               <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1.5">
-                  Cor de Identificação
-                </label>
+                <label className="ledger-label block mb-1.5">Pigmento Identificador</label>
                 <div className="flex flex-wrap gap-2">
                   {PRESET_COLORS.map((hex) => (
                     <button
                       key={hex}
                       type="button"
-                      onClick={() => setFormData(prev => ({ ...prev, color: hex }))}
-                      className="w-7 h-7 rounded-full flex items-center justify-center transition-transform hover:scale-110"
+                      onClick={() => setFormData((prev) => ({ ...prev, color: hex }))}
+                      className={`w-6 h-6 rounded-[4px] flex items-center justify-center transition-transform hover:scale-105 ${
+                        formData.color === hex ? 'ring-2 ring-ink ring-offset-2 ring-offset-surface' : ''
+                      }`}
                       style={{ backgroundColor: hex }}
                     >
-                      {formData.color === hex && <Check className="w-4 h-4 text-white drop-shadow" />}
+                      {formData.color === hex && <Check className="w-3.5 h-3.5 text-white" />}
                     </button>
                   ))}
                 </div>
               </div>
 
-              {/* Essential checkbox (only for expense) */}
+              {/* Essential checkbox */}
               {formData.type === 'EXPENSE' && (
-                <div className="flex items-center space-x-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700">
+                <label className="flex items-start gap-2.5 p-3 rounded-[5px] bg-subtle/60 border border-line cursor-pointer">
                   <input
                     type="checkbox"
                     id="is_essential"
                     checked={formData.is_essential}
-                    onChange={(e) => setFormData(prev => ({ ...prev, is_essential: e.target.checked }))}
-                    className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500"
+                    onChange={(e) =>
+                      setFormData((prev) => ({ ...prev, is_essential: e.target.checked }))
+                    }
+                    className="mt-0.5 rounded accent-[var(--ink-primary)]"
                   />
-                  <label htmlFor="is_essential" className="text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <span className="font-semibold">Gasto Essencial</span> (Custo de vida básico, alimentação, contas fixas, moradia)
-                  </label>
-                </div>
+                  <span className="text-xs text-ink-secondary leading-relaxed">
+                    <strong className="text-ink font-semibold">Gasto Essencial</strong> (Moradia, alimentação básica, saúde e contas fixas)
+                  </span>
+                </label>
               )}
 
-              <div className="flex justify-end space-x-2 pt-2">
+              <div className="flex justify-end gap-2 pt-3 border-t border-line">
                 <button
                   type="button"
                   onClick={() => setModalOpen(false)}
-                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  className="btn-hairline"
                 >
                   Cancelar
                 </button>
-                <button
-                  type="submit"
-                  className="px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white"
-                >
+                <button type="submit" className="btn-ink">
                   Salvar Categoria
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Add Rule */}
+      {ruleModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]">
+          <div className="bg-surface border border-line-strong rounded-lg max-w-md w-full p-5 shadow-2xl">
+            <div className="flex items-start justify-between pb-3 border-b border-line">
+              <div>
+                <span className="ledger-label block">CLASSIFICAÇÃO DETERMINÍSTICA</span>
+                <h3 className="font-serif text-lg font-medium text-ink mt-0.5">
+                  Nova Regra de Leitura
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRuleModalOpen(false)}
+                className="p-1 rounded-[4px] text-ink-muted hover:text-ink hover:bg-subtle"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateRule} className="mt-4 space-y-4">
+              <div>
+                <label className="ledger-label block mb-1.5">Texto ou Padrão no Extrato *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Ex: DROGASIL, UBER, PIX MAQUIAGEM..."
+                  value={ruleForm.pattern}
+                  onChange={(e) => setRuleForm((prev) => ({ ...prev, pattern: e.target.value }))}
+                  className="ledger-input w-full font-mono"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="ledger-label block mb-1.5">Modo de Busca</label>
+                  <select
+                    value={ruleForm.match_type}
+                    onChange={(e) =>
+                      setRuleForm((prev) => ({ ...prev, match_type: e.target.value }))
+                    }
+                    className="ledger-input w-full"
+                  >
+                    <option value="CONTAINS">Contém o texto</option>
+                    <option value="STARTS_WITH">Começa com</option>
+                    <option value="EXACT">Texto exato</option>
+                    <option value="REGEX">Regex</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="ledger-label block mb-1.5">Categoria Destino *</label>
+                  <select
+                    required
+                    value={ruleForm.category_id}
+                    onChange={(e) =>
+                      setRuleForm((prev) => ({ ...prev, category_id: e.target.value }))
+                    }
+                    className="ledger-input w-full"
+                  >
+                    <option value="">Selecione...</option>
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.type === 'INCOME' ? 'Entrada' : 'Saída'})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-line">
+                <button
+                  type="button"
+                  onClick={() => setRuleModalOpen(false)}
+                  className="btn-hairline"
+                >
+                  Cancelar
+                </button>
+                <button type="submit" className="btn-ink">
+                  Salvar Regra
                 </button>
               </div>
             </form>

@@ -1,22 +1,34 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
-from .database import engine, Base
-from .routers import categories, transactions, dashboard, projections, import_statements, budgets
+from .database import engine, Base, ensure_schema_migrations
+from .routers import (
+    categories,
+    transactions,
+    dashboard,
+    projections,
+    import_statements,
+    budgets,
+    categorization,
+    recurrences,
+)
 from .seed import seed_database
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Ensure tables exist
+    # Ensure tables and incremental column migrations exist
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations(engine)
     # Seed default data if database is fresh
     seed_database()
     yield
 
+
 app = FastAPI(
     title="Controle Financeiro Pessoal API",
-    description="API local e rápida com SQLite para gestão financeira e projeção de inflação",
-    version="1.0.0",
+    description="API local e rápida com SQLite para gestão financeira, categorização por similaridade, recorrências e projeção de inflação",
+    version="2.0.0",
     lifespan=lifespan
 )
 
@@ -29,6 +41,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 # Prevent browser/client caching of API responses
 @app.middleware("http")
 async def add_no_cache_header(request, call_next):
@@ -38,6 +51,7 @@ async def add_no_cache_header(request, call_next):
     response.headers["Expires"] = "0"
     return response
 
+
 # Register routers
 app.include_router(dashboard.router, prefix="/api")
 app.include_router(transactions.router, prefix="/api")
@@ -45,7 +59,10 @@ app.include_router(categories.router, prefix="/api")
 app.include_router(projections.router, prefix="/api")
 app.include_router(import_statements.router, prefix="/api")
 app.include_router(budgets.router, prefix="/api")
+app.include_router(categorization.router, prefix="/api")
+app.include_router(recurrences.router, prefix="/api")
+
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "app": "Controle Financeiro Pessoal", "version": "1.0.0"}
+    return {"status": "ok", "app": "Controle Financeiro Pessoal", "version": "2.0.0"}

@@ -4,6 +4,9 @@ from datetime import datetime, date
 from dateutil.relativedelta import relativedelta
 from typing import Optional, List, Dict, Any
 from . import models, schemas
+from .services.categorizer import clean_bank_description, learn_or_update_rule
+from .services.recurrences import get_recurrences_month_summary, compute_equivalent_amounts
+
 
 # ==========================================
 # CATEGORIES CRUD
@@ -26,7 +29,7 @@ def create_category(db: Session, category: schemas.CategoryCreate):
         name=category.name.strip(),
         type=category.type.upper(),
         color=category.color,
-        icon=category.icon,
+        icon=category.icon or "Tag",
         is_essential=category.is_essential
     )
     db.add(db_cat)
@@ -53,6 +56,10 @@ def delete_category(db: Session, category_id: int):
     db_cat = get_category(db, category_id)
     if not db_cat:
         return False
+    # Detach transactions explicitly so SQLite + SQLAlchemy always preserve them with category_id=None
+    db.query(models.Transaction).filter(models.Transaction.category_id == category_id).update(
+        {models.Transaction.category_id: None}, synchronize_session=False
+    )
     db.delete(db_cat)
     db.commit()
     return True
@@ -67,14 +74,15 @@ def get_transaction(db: Session, transaction_id: int):
 
 def get_transactions(
     db: Session,
-    month: Optional[str] = None, # YYYY-MM
+    month: Optional[str] = None,  # YYYY-MM
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     type: Optional[str] = None,
     sub_type: Optional[str] = None,
     category_id: Optional[int] = None,
+    uncategorized: Optional[bool] = None,
     search: Optional[str] = None,
-    limit: int = 100,
+    limit: int = 200,
     offset: int = 0
 ):
     query = db.query(models.Transaction)
@@ -89,7 +97,9 @@ def get_transactions(
         query = query.filter(models.Transaction.type == type.upper())
     if sub_type:
         query = query.filter(models.Transaction.sub_type == sub_type.upper())
-    if category_id:
+    if uncategorized is True:
+        query = query.filter(models.Transaction.category_id.is_(None))
+    elif category_id:
         query = query.filter(models.Transaction.category_id == category_id)
     if search:
         search_filter = f"%{search}%"
@@ -103,19 +113,30 @@ def get_transactions(
     return query.order_by(desc(models.Transaction.date), desc(models.Transaction.id)).offset(offset).limit(limit).all()
 
 def create_transaction(db: Session, tx: schemas.TransactionCreate):
+    desc_clean = tx.description.strip()
     db_tx = models.Transaction(
-        description=tx.description.strip(),
+        description=desc_clean,
+        normalized_description=clean_bank_description(desc_clean),
+        external_id=tx.external_id,
         amount=round(float(tx.amount), 2),
         date=tx.date,
         type=tx.type.upper(),
         sub_type=tx.sub_type.upper() if tx.sub_type else "REGULAR",
         category_id=tx.category_id,
         payment_method=tx.payment_method or "PIX",
-        notes=tx.notes
+        notes=tx.notes,
+        categorization_source=tx.categorization_source or "MANUAL",
+        categorization_confidence=tx.categorization_confidence,
+        recurring_id=tx.recurring_id,
+        recurring_period=tx.recurring_period,
     )
     db.add(db_tx)
     db.commit()
     db.refresh(db_tx)
+
+    if tx.learn_rule and tx.category_id:
+        learn_or_update_rule(db, desc_clean, tx.type.upper(), tx.category_id)
+
     return db_tx
 
 def update_transaction(db: Session, tx_id: int, tx_data: schemas.TransactionUpdate):
@@ -123,6 +144,8 @@ def update_transaction(db: Session, tx_id: int, tx_data: schemas.TransactionUpda
     if not db_tx:
         return None
     data = tx_data.model_dump(exclude_unset=True)
+    learn_rule_flag = data.pop("learn_rule", False)
+
     if "type" in data and data["type"]:
         data["type"] = data["type"].upper()
     if "sub_type" in data and data["sub_type"]:
@@ -131,11 +154,20 @@ def update_transaction(db: Session, tx_id: int, tx_data: schemas.TransactionUpda
         data["amount"] = round(float(data["amount"]), 2)
     if "description" in data and data["description"]:
         data["description"] = data["description"].strip()
+        data["normalized_description"] = clean_bank_description(data["description"])
 
     for key, value in data.items():
         setattr(db_tx, key, value)
+
+    if not db_tx.normalized_description:
+        db_tx.normalized_description = clean_bank_description(db_tx.description)
+
     db.commit()
     db.refresh(db_tx)
+
+    if learn_rule_flag and db_tx.category_id:
+        learn_or_update_rule(db, db_tx.description, db_tx.type, db_tx.category_id)
+
     return db_tx
 
 def delete_transaction(db: Session, tx_id: int):
@@ -146,11 +178,17 @@ def delete_transaction(db: Session, tx_id: int):
     db.commit()
     return True
 
+def delete_transactions_bulk(db: Session, tx_ids: List[int]) -> int:
+    if not tx_ids:
+        return 0
+    deleted = db.query(models.Transaction).filter(models.Transaction.id.in_(tx_ids)).delete(synchronize_session=False)
+    db.commit()
+    return deleted
+
 def clear_all_transactions(db: Session) -> int:
     deleted_count = db.query(models.Transaction).delete()
     db.commit()
     return deleted_count
-
 
 
 # ==========================================
@@ -161,6 +199,14 @@ def get_dashboard_overview(db: Session, target_month: Optional[str] = None) -> s
     today = date.today()
     if not target_month:
         target_month = today.strftime("%Y-%m")
+
+    try:
+        curr_year, curr_m = map(int, target_month.split("-"))
+        ref_date = date(curr_year, curr_m, 1)
+    except Exception:
+        ref_date = date.today().replace(day=1)
+
+    prev_month_str = (ref_date - relativedelta(months=1)).strftime("%Y-%m")
 
     # 1. Total Balance all time
     all_income = db.query(func.coalesce(func.sum(models.Transaction.amount), 0.0))\
@@ -194,9 +240,64 @@ def get_dashboard_overview(db: Session, target_month: Optional[str] = None) -> s
     )
     lifestyle_expense_total = month_expense - essential_expense_total
 
+    # 3b. Previous Month comparison deltas
+    prev_income = float(
+        db.query(func.coalesce(func.sum(models.Transaction.amount), 0.0))
+        .filter(models.Transaction.type == "INCOME", models.Transaction.date.startswith(prev_month_str))
+        .scalar() or 0.0
+    )
+    prev_expense = float(
+        db.query(func.coalesce(func.sum(models.Transaction.amount), 0.0))
+        .filter(models.Transaction.type == "EXPENSE", models.Transaction.date.startswith(prev_month_str))
+        .scalar() or 0.0
+    )
+
+    income_delta_pct = round(((month_income - prev_income) / prev_income) * 100, 1) if prev_income > 0 else None
+    expense_delta_pct = round(((month_expense - prev_expense) / prev_expense) * 100, 1) if prev_expense > 0 else None
+
     # 4. Month Net & Savings Rate
     month_net = round(month_income - month_expense, 2)
     savings_rate = round((month_net / month_income * 100), 1) if month_income > 0 else 0.0
+
+    # 4b. Recurring Forecast & Safe-to-Spend
+    rec_summary = get_recurrences_month_summary(db, target_month)
+    pending_rec_exp = rec_summary["pending_expenses"]
+    pending_rec_inc = rec_summary["pending_income"]
+    committed_rec_total = rec_summary["total_fixed_expenses"]
+    fixed_commitment_rate = rec_summary["income_commitment_pct"]
+
+    projected_month_net = round((month_income + pending_rec_inc) - (month_expense + pending_rec_exp), 2)
+    if (month_income + pending_rec_inc) > 0:
+        safe_to_spend = projected_month_net
+    else:
+        safe_to_spend = round(total_balance - pending_rec_exp, 2)
+
+    # Sort upcoming recurrences (unpaid first by due date, then paid)
+    status_priority = {"OVERDUE": 0, "DUE_SOON": 1, "UPCOMING": 2, "PAID": 3, "SKIPPED": 4}
+    sorted_occs = sorted(
+        rec_summary["occurrences"],
+        key=lambda o: (status_priority.get(o["status"], 9), o["due_date"])
+    )
+    upcoming_recurrences = [schemas.RecurringOccurrenceOut(**o) for o in sorted_occs[:6]]
+
+    # 4c. 50 / 30 / 20 Breakdown
+    savings_amount = max(0.0, month_income - month_expense)
+    base_for_503020 = month_income if month_income > 0 else (month_expense if month_expense > 0 else 1.0)
+    rule_50_30_20 = schemas.Rule503020Breakdown(
+        essential_amount=round(essential_expense_total, 2),
+        essential_pct=round((essential_expense_total / base_for_503020) * 100, 1) if (month_income > 0 or month_expense > 0) else 0.0,
+        lifestyle_amount=round(lifestyle_expense_total, 2),
+        lifestyle_pct=round((lifestyle_expense_total / base_for_503020) * 100, 1) if (month_income > 0 or month_expense > 0) else 0.0,
+        savings_amount=round(savings_amount, 2),
+        savings_pct=round((savings_amount / month_income) * 100, 1) if month_income > 0 else 0.0,
+    )
+
+    # Uncategorized count
+    uncategorized_count = (
+        db.query(func.count(models.Transaction.id))
+        .filter(models.Transaction.category_id.is_(None))
+        .scalar() or 0
+    )
 
     # 5. Category Breakdown for current month
     cat_totals: Dict[Any, Dict[str, Any]] = {}
@@ -204,6 +305,7 @@ def get_dashboard_overview(db: Session, target_month: Optional[str] = None) -> s
         cat_id = t.category_id
         cat_name = t.category.name if t.category else "Sem Categoria"
         color = t.category.color if t.category else "#94A3B8"
+        icon = t.category.icon if t.category else "Tag"
         is_ess = t.category.is_essential if t.category else False
 
         if cat_name not in cat_totals:
@@ -211,6 +313,7 @@ def get_dashboard_overview(db: Session, target_month: Optional[str] = None) -> s
                 "category_id": cat_id,
                 "category_name": cat_name,
                 "color": color,
+                "icon": icon,
                 "total_amount": 0.0,
                 "is_essential": is_ess
             }
@@ -223,18 +326,13 @@ def get_dashboard_overview(db: Session, target_month: Optional[str] = None) -> s
             category_id=item["category_id"],
             category_name=item["category_name"],
             color=item["color"],
+            icon=item["icon"],
             total_amount=round(item["total_amount"], 2),
             percentage=pct,
             is_essential=item["is_essential"]
         ))
 
     # 6. Monthly Trend (last 6 months up to target_month)
-    try:
-        curr_year, curr_m = map(int, target_month.split("-"))
-        ref_date = date(curr_year, curr_m, 1)
-    except Exception:
-        ref_date = date.today().replace(day=1)
-
     monthly_trend = []
     for i in range(5, -1, -1):
         m_date = ref_date - relativedelta(months=i)
@@ -270,6 +368,19 @@ def get_dashboard_overview(db: Session, target_month: Optional[str] = None) -> s
         month_expense=round(month_expense, 2),
         month_net=month_net,
         savings_rate=savings_rate,
+        previous_month_income=round(prev_income, 2),
+        previous_month_expense=round(prev_expense, 2),
+        income_delta_pct=income_delta_pct,
+        expense_delta_pct=expense_delta_pct,
+        pending_recurring_expenses=pending_rec_exp,
+        pending_recurring_income=pending_rec_inc,
+        committed_recurring_total=committed_rec_total,
+        safe_to_spend=safe_to_spend,
+        projected_month_net=projected_month_net,
+        fixed_commitment_rate=fixed_commitment_rate,
+        uncategorized_count=uncategorized_count,
+        rule_50_30_20=rule_50_30_20,
+        upcoming_recurrences=upcoming_recurrences,
         income_breakdown=income_breakdown,
         essential_expense_total=round(essential_expense_total, 2),
         lifestyle_expense_total=round(lifestyle_expense_total, 2),
@@ -291,13 +402,11 @@ def calculate_inflation_projection(
     annual_rate = request.annual_rate
     months_ahead = request.months_ahead
 
-    # Effective monthly inflation rate compound: (1 + i_annual)^(1/12) - 1
     if annual_rate > 0:
         monthly_effective_rate = ((1.0 + (annual_rate / 100.0)) ** (1.0 / 12.0)) - 1.0
     else:
         monthly_effective_rate = 0.0
 
-    # 1. Query distinct months with expenses available
     distinct_months = [
         row[0] for row in db.query(func.distinct(func.substr(models.Transaction.date, 1, 7)))
         .filter(models.Transaction.type == "EXPENSE")
@@ -309,7 +418,6 @@ def calculate_inflation_projection(
     target_months: List[str] = []
     mode = request.baseline_mode or ("latest_month" if request.lookback_months == 1 else "average_months")
 
-    # 2. Determine target months according to baseline_mode
     if request.custom_baseline and request.custom_baseline > 0:
         mode = "custom"
         target_months = []
@@ -321,20 +429,17 @@ def calculate_inflation_projection(
         if request.exclude_current_month and current_month_str in candidates and len(candidates) > 1:
             candidates = [m for m in candidates if m != current_month_str]
         target_months = [candidates[0]] if candidates else []
-    else:  # "average_months"
+    else:
         mode = "average_months"
         candidates = distinct_months
         if request.exclude_current_month and current_month_str in candidates and len(candidates) > 1:
             candidates = [m for m in candidates if m != current_month_str]
-        
+
         if request.lookback_months == 0:
             target_months = candidates
         else:
             target_months = candidates[:max(1, request.lookback_months)]
 
-    # 3. Aggregate expenses across target_months
-    # Calculating monthly sums per category to guarantee that the baseline average is
-    # strictly based on the sum of monthly transactions per category (not transaction averages).
     cat_data: Dict[str, Dict[str, Any]] = {}
     monthly_totals: Dict[str, float] = {m: 0.0 for m in target_months}
     total_past_expense = 0.0
@@ -383,16 +488,23 @@ def calculate_inflation_projection(
         baseline_total_avg = float(request.custom_baseline or 0.0)
         baseline_essential_avg = float(request.custom_baseline or 0.0)
     else:
-        baseline_total_avg = 0.0
-        baseline_essential_avg = 0.0
+        # Fallback to active recurring items if no historical transactions yet
+        active_recs = db.query(models.RecurringItem).filter(
+            models.RecurringItem.is_active == True,
+            models.RecurringItem.type == "EXPENSE"
+        ).all()
+        baseline_total_avg = sum(compute_equivalent_amounts(r.amount, r.frequency)[0] for r in active_recs)
+        baseline_essential_avg = sum(
+            compute_equivalent_amounts(r.amount, r.frequency)[0]
+            for r in active_recs
+            if (r.category and r.category.is_essential) or r.kind == "FIXED_BILL"
+        )
 
-    # Choose effective baseline depending on whether non-essential is included
     if mode == "custom":
         baseline_cost_used = baseline_total_avg
     else:
         baseline_cost_used = baseline_total_avg if request.include_discretionary else baseline_essential_avg
 
-    # 4. Compute monthly compound projections for next N months
     projected_months = []
     total_extra_cost = 0.0
 
@@ -403,7 +515,7 @@ def calculate_inflation_projection(
 
         proj_essential = baseline_essential_avg * compound_factor
         proj_total = baseline_total_avg * compound_factor
-        
+
         chosen_baseline = baseline_cost_used
         chosen_projected = proj_total if request.include_discretionary else proj_essential
         extra_this_month = max(0.0, chosen_projected - chosen_baseline)
@@ -417,7 +529,6 @@ def calculate_inflation_projection(
             inflation_impact=round(extra_this_month, 2)
         ))
 
-    # 5. Category breakdown projections based on monthly sums per category
     category_projections = []
     final_compound = (1.0 + monthly_effective_rate) ** months_ahead
 
@@ -469,7 +580,6 @@ def calculate_emergency_fund(
     annual_inflation_rate: float = 4.5,
     custom_liquid_assets: Optional[float] = None
 ) -> schemas.EmergencyFundOverview:
-    # 1. Calculate current liquid balance (or use custom)
     if custom_liquid_assets is not None and custom_liquid_assets >= 0:
         liquid_assets = float(custom_liquid_assets)
     else:
@@ -479,7 +589,6 @@ def calculate_emergency_fund(
             .filter(models.Transaction.type == "EXPENSE").scalar()
         liquid_assets = max(0.0, float(all_income) - float(all_expense))
 
-    # 2. Get past months for baseline
     distinct_months = [
         row[0] for row in db.query(func.distinct(func.substr(models.Transaction.date, 1, 7)))
         .filter(models.Transaction.type == "EXPENSE")
@@ -507,18 +616,38 @@ def calculate_emergency_fund(
         monthly_total_avg = total_spent / num_months
         monthly_essential_avg = essential_spent / num_months
 
-    # If no essential categories were marked or data is sparse, fallback to 70% of total
+    # Calculate active recurring essential commitments
+    active_recs = db.query(models.RecurringItem).filter(
+        models.RecurringItem.is_active == True,
+        models.RecurringItem.type == "EXPENSE"
+    ).all()
+    recurring_essential_monthly = round(
+        sum(
+            compute_equivalent_amounts(r.amount, r.frequency)[0]
+            for r in active_recs
+            if (r.category and r.category.is_essential) or r.kind == "FIXED_BILL"
+        ),
+        2
+    )
+    recurring_total_monthly = round(
+        sum(compute_equivalent_amounts(r.amount, r.frequency)[0] for r in active_recs),
+        2
+    )
+
+    if monthly_essential_avg == 0.0 and recurring_essential_monthly > 0:
+        monthly_essential_avg = recurring_essential_monthly
+    if monthly_total_avg == 0.0 and recurring_total_monthly > 0:
+        monthly_total_avg = recurring_total_monthly
+
     if monthly_essential_avg == 0.0 and monthly_total_avg > 0:
         monthly_essential_avg = monthly_total_avg * 0.70
 
-    # Ensure baseline is non-zero for safe division
     safe_essential = monthly_essential_avg if monthly_essential_avg > 0 else 1.0
     safe_total = monthly_total_avg if monthly_total_avg > 0 else 1.0
 
     months_covered_essential = round(liquid_assets / safe_essential, 1) if monthly_essential_avg > 0 else 0.0
     months_covered_total = round(liquid_assets / safe_total, 1) if monthly_total_avg > 0 else 0.0
 
-    # Profiles: 3, 6, 12 months
     profiles = [
         (3, "3 Meses • Estabilidade (Servidor Público / CLT Estável)"),
         (6, "6 Meses • Padrão Ouro (Recomendado para CLT / Família)"),
@@ -550,10 +679,10 @@ def calculate_emergency_fund(
         lookback_months=num_months,
         monthly_essential_avg=round(monthly_essential_avg, 2),
         monthly_total_avg=round(monthly_total_avg, 2),
+        recurring_essential_monthly=recurring_essential_monthly,
         current_liquid_assets=round(liquid_assets, 2),
         months_covered_essential=months_covered_essential,
         months_covered_total=months_covered_total,
         annual_inflation_rate=annual_inflation_rate,
         targets=targets
     )
-
