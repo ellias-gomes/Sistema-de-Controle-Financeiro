@@ -12,9 +12,8 @@ venv/
 .venv/
 .pytest_cache/
 
-# Node / Frontend build & caches
+# Node / Frontend (mantemos frontend/dist/ commitado para servidores ARM/Termux)
 frontend/node_modules/
-frontend/dist/
 .vite/
 
 # IDEs & OS

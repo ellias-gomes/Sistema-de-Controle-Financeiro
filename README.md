@@ -100,9 +100,9 @@ controle_financeiro/
 
 ### Execução Automática com 1 Comando
 
-No terminal Linux / macOS:
+No terminal Linux / Termux / macOS (processo único servindo backend + `frontend/dist` na porta `$PORT`):
 ```bash
-./start.sh
+PORT=8080 ./start.sh
 ```
 
 No Windows:
@@ -110,8 +110,8 @@ No Windows:
 start.bat
 ```
 
-- **Interface Web:** [http://localhost:5173](http://localhost:5173)
-- **Documentação Swagger da API:** [http://localhost:8000/docs](http://localhost:8000/docs)
+- **Interface Web (Processo Único):** [http://localhost:8080](http://localhost:8080) (ou `http://$HOST:$PORT`)
+- **Documentação Swagger da API:** [http://localhost:8080/docs](http://localhost:8080/docs)
 
 ### Executando os Testes Automatizados
 

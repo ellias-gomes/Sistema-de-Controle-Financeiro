@@ -1,6 +1,4 @@
-const API_BASE_URL = typeof window !== 'undefined' && window.location.port === '5173'
-  ? '/api'
-  : 'http://127.0.0.1:8000/api';
+const API_BASE_URL = './api';
 
 async function request(endpoint, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
