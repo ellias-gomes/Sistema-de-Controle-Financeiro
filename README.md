@@ -32,8 +32,8 @@ Um sistema completo, moderno e focado em **Gestão Financeira Pessoal**, projeta
 ## 🛠️ Stack Tecnológico
 
 * **Banco de Dados:** SQLite (`backend/financeiro.db`) com migração automática e não-destrutiva na inicialização.
-* **Backend:** Python 3.12 + FastAPI + SQLAlchemy 2 + Pydantic v2.
-* **Frontend:** React 18 + Vite + Tailwind CSS + Recharts + Lucide Icons.
+* **Backend:** Python 3.12+ + Flask + Waitress + SQLAlchemy 2 (100% Python puro, compatível com ARM / Termux).
+* **Frontend:** React 18 + Vite + Tailwind CSS + Recharts + Lucide Icons (build estático em `frontend/dist/`).
 
 ---
 
@@ -111,7 +111,7 @@ start.bat
 ```
 
 - **Interface Web (Processo Único):** [http://localhost:8080](http://localhost:8080) (ou `http://$HOST:$PORT`)
-- **Documentação Swagger da API:** [http://localhost:8080/docs](http://localhost:8080/docs)
+- **Healthcheck da API:** [http://localhost:8080/api/health](http://localhost:8080/api/health)
 
 ### Executando os Testes Automatizados
 

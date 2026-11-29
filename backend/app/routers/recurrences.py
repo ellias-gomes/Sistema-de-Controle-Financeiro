@@ -1,17 +1,15 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
 from datetime import datetime, date
-from typing import List, Optional, Dict, Any
-from ..database import get_db
+from flask import Blueprint, jsonify, request
+from sqlalchemy.orm import Session
+from ..database import db_session
 from ..models import RecurringItem, RecurringSkip, Transaction, Category
 from ..schemas import (
     RecurringItemCreate,
     RecurringItemUpdate,
     RecurringItemOut,
-    RecurrencesMonthOverview,
     RecurrenceConfirmRequest,
     RecurrenceSkipRequest,
-    TransactionOut,
+    serialize_orm,
 )
 from ..services.recurrences import (
     compute_equivalent_amounts,
@@ -20,7 +18,7 @@ from ..services.recurrences import (
 )
 from ..services.categorizer import clean_bank_description
 
-router = APIRouter(prefix="/recurrences", tags=["Recurrences"])
+bp = Blueprint("recurrences", __name__, url_prefix="/api/recurrences")
 
 
 def _enrich_item_out(item: RecurringItem) -> RecurringItemOut:
@@ -31,45 +29,12 @@ def _enrich_item_out(item: RecurringItem) -> RecurringItemOut:
     return out
 
 
-@router.get("/", response_model=List[RecurringItemOut])
-def list_recurrences(
-    type: Optional[str] = Query(None, description="EXPENSE or INCOME"),
-    active_only: bool = Query(False),
-    db: Session = Depends(get_db)
-):
-    query = db.query(RecurringItem)
-    if type:
-        query = query.filter(RecurringItem.type == type.upper())
-    if active_only:
-        query = query.filter(RecurringItem.is_active == True)
-
-    items = query.order_by(RecurringItem.is_active.desc(), RecurringItem.day_of_month.asc(), RecurringItem.title.asc()).all()
-    return [_enrich_item_out(i) for i in items]
-
-
-@router.get("/month-overview", response_model=RecurrencesMonthOverview)
-def get_month_overview(
-    month: Optional[str] = Query(None, description="Target month YYYY-MM"),
-    db: Session = Depends(get_db)
-):
-    if not month:
-        today = date.today()
-        month = today.strftime("%Y-%m")
-    summary = get_recurrences_month_summary(db, month)
-    return RecurrencesMonthOverview(**summary)
-
-
-@router.get("/candidates")
-def get_candidates(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
-    return detect_recurring_candidates(db)
-
-
-@router.post("/", response_model=RecurringItemOut, status_code=status.HTTP_201_CREATED)
-def create_recurrence(payload: RecurringItemCreate, db: Session = Depends(get_db)):
+# Reusable service-level functions (also imported by backend/tests/test_finflow_v2.py)
+def create_recurrence(payload: RecurringItemCreate, db: Session) -> RecurringItemOut:
     if payload.category_id:
         cat = db.query(Category).filter(Category.id == payload.category_id).first()
         if not cat:
-            raise HTTPException(status_code=400, detail="Categoria informada não existe.")
+            raise ValueError("Categoria informada não existe.")
 
     item = RecurringItem(
         title=payload.title.strip(),
@@ -99,77 +64,29 @@ def create_recurrence(payload: RecurringItemCreate, db: Session = Depends(get_db
     return _enrich_item_out(item)
 
 
-@router.put("/{rec_id}", response_model=RecurringItemOut)
-def update_recurrence(rec_id: int, payload: RecurringItemUpdate, db: Session = Depends(get_db)):
-    item = db.query(RecurringItem).filter(RecurringItem.id == rec_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Recorrência não encontrada.")
-
-    data = payload.model_dump(exclude_unset=True)
-    if "title" in data and data["title"]:
-        data["title"] = data["title"].strip()
-    if "description" in data and data["description"]:
-        data["description"] = data["description"].strip()
-    if "amount" in data and data["amount"] is not None:
-        data["amount"] = round(float(data["amount"]), 2)
-    if "type" in data and data["type"]:
-        data["type"] = data["type"].upper()
-    if "sub_type" in data and data["sub_type"]:
-        data["sub_type"] = data["sub_type"].upper()
-    if "kind" in data and data["kind"]:
-        data["kind"] = data["kind"].upper()
-    if "frequency" in data and data["frequency"]:
-        data["frequency"] = data["frequency"].upper()
-
-    for k, v in data.items():
-        setattr(item, k, v)
-
-    item.updated_at = datetime.utcnow()
-    db.commit()
-    db.refresh(item)
-    return _enrich_item_out(item)
-
-
-@router.delete("/{rec_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_recurrence(rec_id: int, db: Session = Depends(get_db)):
-    item = db.query(RecurringItem).filter(RecurringItem.id == rec_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Recorrência não encontrada.")
-    db.delete(item)
-    db.commit()
-    return None
-
-
-@router.post("/{rec_id}/confirm", response_model=TransactionOut)
 def confirm_recurrence_occurrence(
     rec_id: int,
     payload: RecurrenceConfirmRequest,
-    db: Session = Depends(get_db)
-):
-    """
-    Confirms payment or receipt of a recurring occurrence for a given period,
-    generating the linked Transaction in the database.
-    """
+    db: Session,
+) -> Transaction:
     item = db.query(RecurringItem).filter(RecurringItem.id == rec_id).first()
     if not item:
-        raise HTTPException(status_code=404, detail="Recorrência não encontrada.")
+        raise LookupError("Recorrência não encontrada.")
 
-    # Check if already confirmed for this period
     existing_tx = (
         db.query(Transaction)
         .filter(
             Transaction.recurring_id == rec_id,
-            Transaction.recurring_period == payload.period
+            Transaction.recurring_period == payload.period,
         )
         .first()
     )
     if existing_tx:
-        raise HTTPException(status_code=400, detail="Esta ocorrência já foi confirmada neste período.")
+        raise ValueError("Esta ocorrência já foi confirmada neste período.")
 
-    # Remove skip if it was previously skipped
     db.query(RecurringSkip).filter(
         RecurringSkip.recurring_id == rec_id,
-        RecurringSkip.period == payload.period
+        RecurringSkip.period == payload.period,
     ).delete()
 
     tx_date = payload.date
@@ -181,7 +98,10 @@ def confirm_recurrence_occurrence(
         else:
             tx_date = today_str
 
-    final_amount = round(float(payload.actual_amount if payload.actual_amount is not None else item.amount), 2)
+    final_amount = round(
+        float(payload.actual_amount if payload.actual_amount is not None else item.amount),
+        2,
+    )
     desc_text = item.description or item.title
 
     tx = Transaction(
@@ -205,21 +125,20 @@ def confirm_recurrence_occurrence(
     return tx
 
 
-@router.post("/{rec_id}/skip")
 def skip_recurrence_occurrence(
     rec_id: int,
     payload: RecurrenceSkipRequest,
-    db: Session = Depends(get_db)
+    db: Session,
 ):
     item = db.query(RecurringItem).filter(RecurringItem.id == rec_id).first()
     if not item:
-        raise HTTPException(status_code=404, detail="Recorrência não encontrada.")
+        raise LookupError("Recorrência não encontrada.")
 
     existing = (
         db.query(RecurringSkip)
         .filter(
             RecurringSkip.recurring_id == rec_id,
-            RecurringSkip.period == payload.period
+            RecurringSkip.period == payload.period,
         )
         .first()
     )
@@ -229,7 +148,7 @@ def skip_recurrence_occurrence(
         skip = RecurringSkip(
             recurring_id=rec_id,
             period=payload.period,
-            reason=payload.reason or "Pulado pelo usuário"
+            reason=payload.reason or "Pulado pelo usuário",
         )
         db.add(skip)
 
@@ -237,15 +156,144 @@ def skip_recurrence_occurrence(
     return {"status": "skipped", "recurring_id": rec_id, "period": payload.period}
 
 
-@router.delete("/{rec_id}/skip/{period}", status_code=status.HTTP_204_NO_CONTENT)
-def unskip_recurrence_occurrence(
-    rec_id: int,
-    period: str,
-    db: Session = Depends(get_db)
-):
-    db.query(RecurringSkip).filter(
-        RecurringSkip.recurring_id == rec_id,
-        RecurringSkip.period == period
-    ).delete()
-    db.commit()
-    return None
+# Flask Routes
+@bp.get("/")
+def list_recurrences_route():
+    rec_type = request.args.get("type") or None
+    active_only = str(request.args.get("active_only", "")).lower() in ("true", "1", "yes")
+
+    with db_session() as db:
+        query = db.query(RecurringItem)
+        if rec_type:
+            query = query.filter(RecurringItem.type == rec_type.upper())
+        if active_only:
+            query = query.filter(RecurringItem.is_active == True)
+
+        items = query.order_by(
+            RecurringItem.is_active.desc(),
+            RecurringItem.day_of_month.asc(),
+            RecurringItem.title.asc(),
+        ).all()
+        return jsonify(serialize_orm([_enrich_item_out(i) for i in items]))
+
+
+@bp.get("/month-overview")
+def get_month_overview_route():
+    month = request.args.get("month") or None
+    if not month:
+        month = date.today().strftime("%Y-%m")
+    with db_session() as db:
+        summary = get_recurrences_month_summary(db, month)
+        return jsonify(serialize_orm(summary))
+
+
+@bp.get("/candidates")
+def get_candidates_route():
+    with db_session() as db:
+        return jsonify(detect_recurring_candidates(db))
+
+
+@bp.post("/")
+def create_recurrence_route():
+    try:
+        payload = RecurringItemCreate.from_dict(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 400
+
+    with db_session() as db:
+        try:
+            res = create_recurrence(payload, db)
+            return jsonify(serialize_orm(res)), 201
+        except ValueError as e:
+            return jsonify({"detail": str(e)}), 400
+
+
+@bp.put("/<int:rec_id>")
+def update_recurrence_route(rec_id: int):
+    try:
+        payload = RecurringItemUpdate.from_dict(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 400
+
+    with db_session() as db:
+        item = db.query(RecurringItem).filter(RecurringItem.id == rec_id).first()
+        if not item:
+            return jsonify({"detail": "Recorrência não encontrada."}), 404
+
+        data = payload.model_dump(exclude_unset=True)
+        if "title" in data and data["title"]:
+            data["title"] = data["title"].strip()
+        if "description" in data and data["description"]:
+            data["description"] = data["description"].strip()
+        if "amount" in data and data["amount"] is not None:
+            data["amount"] = round(float(data["amount"]), 2)
+        if "type" in data and data["type"]:
+            data["type"] = data["type"].upper()
+        if "sub_type" in data and data["sub_type"]:
+            data["sub_type"] = data["sub_type"].upper()
+        if "kind" in data and data["kind"]:
+            data["kind"] = data["kind"].upper()
+        if "frequency" in data and data["frequency"]:
+            data["frequency"] = data["frequency"].upper()
+
+        for k, v in data.items():
+            setattr(item, k, v)
+
+        item.updated_at = datetime.utcnow()
+        db.commit()
+        db.refresh(item)
+        return jsonify(serialize_orm(_enrich_item_out(item)))
+
+
+@bp.delete("/<int:rec_id>")
+def delete_recurrence_route(rec_id: int):
+    with db_session() as db:
+        item = db.query(RecurringItem).filter(RecurringItem.id == rec_id).first()
+        if not item:
+            return jsonify({"detail": "Recorrência não encontrada."}), 404
+        db.delete(item)
+        db.commit()
+        return "", 204
+
+
+@bp.post("/<int:rec_id>/confirm")
+def confirm_recurrence_occurrence_route(rec_id: int):
+    try:
+        payload = RecurrenceConfirmRequest.from_dict(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 400
+
+    with db_session() as db:
+        try:
+            tx = confirm_recurrence_occurrence(rec_id, payload, db)
+            return jsonify(serialize_orm(tx))
+        except LookupError as e:
+            return jsonify({"detail": str(e)}), 404
+        except ValueError as e:
+            return jsonify({"detail": str(e)}), 400
+
+
+@bp.post("/<int:rec_id>/skip")
+def skip_recurrence_occurrence_route(rec_id: int):
+    try:
+        payload = RecurrenceSkipRequest.from_dict(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 400
+
+    with db_session() as db:
+        try:
+            res = skip_recurrence_occurrence(rec_id, payload, db)
+            return jsonify(res)
+        except LookupError as e:
+            return jsonify({"detail": str(e)}), 404
+
+
+@bp.delete("/<int:rec_id>/skip/<period>")
+def unskip_recurrence_occurrence_route(rec_id: int, period: str):
+    with db_session() as db:
+        db.query(RecurringSkip).filter(
+            RecurringSkip.recurring_id == rec_id,
+            RecurringSkip.period == period,
+        ).delete()
+        db.commit()
+        return "", 204

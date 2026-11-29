@@ -1,14 +1,14 @@
-from fastapi import APIRouter, Depends, Query
-from sqlalchemy.orm import Session
-from typing import Optional
-from .. import schemas, crud
-from ..database import get_db
+from flask import Blueprint, jsonify, request
+from .. import crud
+from ..database import db_session
+from ..schemas import serialize_orm
 
-router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
+bp = Blueprint("dashboard", __name__, url_prefix="/api/dashboard")
 
-@router.get("/overview", response_model=schemas.DashboardOverview)
-def get_overview(
-    month: Optional[str] = Query(None, description="Target month in YYYY-MM format, defaults to current month"),
-    db: Session = Depends(get_db)
-):
-    return crud.get_dashboard_overview(db, target_month=month)
+
+@bp.get("/overview")
+def get_overview():
+    month = request.args.get("month") or None
+    with db_session() as db:
+        overview = crud.get_dashboard_overview(db, target_month=month)
+        return jsonify(serialize_orm(overview))

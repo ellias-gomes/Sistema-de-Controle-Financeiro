@@ -1,91 +1,126 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
-from typing import List, Optional
-from pydantic import BaseModel
+from flask import Blueprint, jsonify, request
 from .. import schemas, crud
-from ..database import get_db
+from ..database import db_session
+from ..schemas import serialize_orm
 
-router = APIRouter(prefix="/transactions", tags=["Transactions"])
-
-
-class BulkDeleteRequest(BaseModel):
-    transaction_ids: List[int]
+bp = Blueprint("transactions", __name__, url_prefix="/api/transactions")
 
 
-@router.get("/", response_model=List[schemas.TransactionOut])
-def list_transactions(
-    month: Optional[str] = Query(None, description="Filter by YYYY-MM"),
-    start_date: Optional[str] = Query(None, description="Start date YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="End date YYYY-MM-DD"),
-    type: Optional[str] = Query(None, description="Filter by INCOME or EXPENSE"),
-    sub_type: Optional[str] = Query(None, description="Filter by SALARY, ADVANCE, EXTRA, REGULAR"),
-    category_id: Optional[int] = Query(None, description="Filter by category ID"),
-    uncategorized: Optional[bool] = Query(None, description="If true, filter only transactions without category"),
-    search: Optional[str] = Query(None, description="Search description or notes"),
-    limit: int = Query(200, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
-    db: Session = Depends(get_db)
-):
-    return crud.get_transactions(
-        db=db,
-        month=month,
-        start_date=start_date,
-        end_date=end_date,
-        type=type,
-        sub_type=sub_type,
-        category_id=category_id,
-        uncategorized=uncategorized,
-        search=search,
-        limit=limit,
-        offset=offset
-    )
-
-
-@router.delete("/clear/all", status_code=status.HTTP_200_OK)
-def clear_all_transactions(db: Session = Depends(get_db)):
-    """Deletes all transactions to allow starting with a clean/empty database."""
-    count = crud.clear_all_transactions(db)
-    return {"message": f"{count} transações removidas com sucesso", "count": count}
-
-
-@router.post("/bulk-delete", status_code=status.HTTP_200_OK)
-def bulk_delete_transactions(payload: BulkDeleteRequest, db: Session = Depends(get_db)):
-    count = crud.delete_transactions_bulk(db, payload.transaction_ids)
-    return {"message": f"{count} transações removidas com sucesso", "count": count}
-
-
-@router.get("/{tx_id}", response_model=schemas.TransactionOut)
-def read_transaction(tx_id: int, db: Session = Depends(get_db)):
-    tx = crud.get_transaction(db, tx_id)
-    if not tx:
-        raise HTTPException(status_code=404, detail="Transação não encontrada")
-    return tx
-
-
-@router.post("/", response_model=schemas.TransactionOut, status_code=status.HTTP_201_CREATED)
-def create_transaction(tx: schemas.TransactionCreate, db: Session = Depends(get_db)):
-    if tx.category_id:
-        cat = crud.get_category(db, tx.category_id)
-        if not cat:
-            raise HTTPException(status_code=400, detail="Categoria informada não existe")
-    return crud.create_transaction(db, tx)
-
-
-@router.put("/{tx_id}", response_model=schemas.TransactionOut)
-def update_transaction(tx_id: int, tx_data: schemas.TransactionUpdate, db: Session = Depends(get_db)):
-    if tx_data.category_id:
-        cat = crud.get_category(db, tx_data.category_id)
-        if not cat:
-            raise HTTPException(status_code=400, detail="Categoria informada não existe")
-    updated = crud.update_transaction(db, tx_id, tx_data)
-    if not updated:
-        raise HTTPException(status_code=404, detail="Transação não encontrada")
-    return updated
-
-
-@router.delete("/{tx_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_transaction(tx_id: int, db: Session = Depends(get_db)):
-    success = crud.delete_transaction(db, tx_id)
-    if not success:
-        raise HTTPException(status_code=404, detail="Transação não encontrada")
+def _parse_bool(val):
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no"):
+        return False
     return None
+
+
+@bp.get("/")
+def list_transactions():
+    month = request.args.get("month") or None
+    start_date = request.args.get("start_date") or None
+    end_date = request.args.get("end_date") or None
+    tx_type = request.args.get("type") or None
+    sub_type = request.args.get("sub_type") or None
+    cat_id_raw = request.args.get("category_id")
+    category_id = int(cat_id_raw) if cat_id_raw and cat_id_raw.isdigit() else None
+    uncategorized = _parse_bool(request.args.get("uncategorized"))
+    search = request.args.get("search") or None
+
+    try:
+        limit = max(1, min(1000, int(request.args.get("limit", 200))))
+    except ValueError:
+        limit = 200
+    try:
+        offset = max(0, int(request.args.get("offset", 0)))
+    except ValueError:
+        offset = 0
+
+    with db_session() as db:
+        items = crud.get_transactions(
+            db=db,
+            month=month,
+            start_date=start_date,
+            end_date=end_date,
+            type=tx_type,
+            sub_type=sub_type,
+            category_id=category_id,
+            uncategorized=uncategorized,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return jsonify(serialize_orm(items))
+
+
+@bp.delete("/clear/all")
+def clear_all_transactions():
+    """Deletes all transactions to allow starting with a clean/empty database."""
+    with db_session() as db:
+        count = crud.clear_all_transactions(db)
+        return jsonify({"message": f"{count} transações removidas com sucesso", "count": count})
+
+
+@bp.post("/bulk-delete")
+def bulk_delete_transactions():
+    data = request.get_json(silent=True) or {}
+    ids = [int(x) for x in (data.get("transaction_ids") or [])]
+    with db_session() as db:
+        count = crud.delete_transactions_bulk(db, ids)
+        return jsonify({"message": f"{count} transações removidas com sucesso", "count": count})
+
+
+@bp.get("/<int:tx_id>")
+def read_transaction(tx_id: int):
+    with db_session() as db:
+        tx = crud.get_transaction(db, tx_id)
+        if not tx:
+            return jsonify({"detail": "Transação não encontrada"}), 404
+        return jsonify(serialize_orm(tx))
+
+
+@bp.post("/")
+def create_transaction():
+    try:
+        payload = schemas.TransactionCreate.from_dict(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 400
+
+    with db_session() as db:
+        if payload.category_id:
+            cat = crud.get_category(db, payload.category_id)
+            if not cat:
+                return jsonify({"detail": "Categoria informada não existe"}), 400
+        tx = crud.create_transaction(db, payload)
+        return jsonify(serialize_orm(tx)), 201
+
+
+@bp.put("/<int:tx_id>")
+def update_transaction(tx_id: int):
+    try:
+        payload = schemas.TransactionUpdate.from_dict(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 400
+
+    with db_session() as db:
+        if payload.category_id:
+            cat = crud.get_category(db, payload.category_id)
+            if not cat:
+                return jsonify({"detail": "Categoria informada não existe"}), 400
+        updated = crud.update_transaction(db, tx_id, payload)
+        if not updated:
+            return jsonify({"detail": "Transação não encontrada"}), 404
+        return jsonify(serialize_orm(updated))
+
+
+@bp.delete("/<int:tx_id>")
+def delete_transaction(tx_id: int):
+    with db_session() as db:
+        success = crud.delete_transaction(db, tx_id)
+        if not success:
+            return jsonify({"detail": "Transação não encontrada"}), 404
+        return "", 204

@@ -1,39 +1,61 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
-from typing import List, Optional
+from flask import Blueprint, jsonify, request
 from .. import schemas, crud
-from ..database import get_db
+from ..database import db_session
+from ..schemas import serialize_orm
 
-router = APIRouter(prefix="/categories", tags=["Categories"])
+bp = Blueprint("categories", __name__, url_prefix="/api/categories")
 
-@router.get("/", response_model=List[schemas.CategoryOut])
-def list_categories(type: Optional[str] = None, db: Session = Depends(get_db)):
-    return crud.get_categories(db, type=type)
 
-@router.get("/{category_id}", response_model=schemas.CategoryOut)
-def read_category(category_id: int, db: Session = Depends(get_db)):
-    cat = crud.get_category(db, category_id)
-    if not cat:
-        raise HTTPException(status_code=404, detail="Categoria não encontrada")
-    return cat
+@bp.get("/")
+def list_categories():
+    cat_type = request.args.get("type") or None
+    with db_session() as db:
+        items = crud.get_categories(db, type=cat_type)
+        return jsonify(serialize_orm(items))
 
-@router.post("/", response_model=schemas.CategoryOut, status_code=status.HTTP_201_CREATED)
-def create_category(cat: schemas.CategoryCreate, db: Session = Depends(get_db)):
-    existing = crud.get_category_by_name(db, cat.name)
-    if existing:
-        raise HTTPException(status_code=400, detail="Já existe uma categoria com este nome")
-    return crud.create_category(db, cat)
 
-@router.put("/{category_id}", response_model=schemas.CategoryOut)
-def update_category(category_id: int, cat: schemas.CategoryUpdate, db: Session = Depends(get_db)):
-    updated = crud.update_category(db, category_id, cat)
-    if not updated:
-        raise HTTPException(status_code=404, detail="Categoria não encontrada")
-    return updated
+@bp.get("/<int:category_id>")
+def read_category(category_id: int):
+    with db_session() as db:
+        cat = crud.get_category(db, category_id)
+        if not cat:
+            return jsonify({"detail": "Categoria não encontrada"}), 404
+        return jsonify(serialize_orm(cat))
 
-@router.delete("/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_category(category_id: int, db: Session = Depends(get_db)):
-    success = crud.delete_category(db, category_id)
-    if not success:
-        raise HTTPException(status_code=404, detail="Categoria não encontrada")
-    return None
+
+@bp.post("/")
+def create_category():
+    try:
+        payload = schemas.CategoryCreate.from_dict(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 400
+
+    with db_session() as db:
+        existing = crud.get_category_by_name(db, payload.name)
+        if existing:
+            return jsonify({"detail": "Já existe uma categoria com este nome"}), 400
+        created = crud.create_category(db, payload)
+        return jsonify(serialize_orm(created)), 201
+
+
+@bp.put("/<int:category_id>")
+def update_category(category_id: int):
+    try:
+        payload = schemas.CategoryUpdate.from_dict(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 400
+
+    with db_session() as db:
+        updated = crud.update_category(db, category_id, payload)
+        if not updated:
+            return jsonify({"detail": "Categoria não encontrada"}), 404
+        return jsonify(serialize_orm(updated))
+
+
+@bp.delete("/<int:category_id>")
+def delete_category(category_id: int):
+    with db_session() as db:
+        success = crud.delete_category(db, category_id)
+        if not success:
+            return jsonify({"detail": "Categoria não encontrada"}), 404
+        return "", 204
