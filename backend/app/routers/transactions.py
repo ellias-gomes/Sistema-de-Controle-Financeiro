@@ -57,6 +57,14 @@ def list_transactions():
         return jsonify(serialize_orm(items))
 
 
+@bp.get("/invoice-candidates")
+def list_invoice_candidates():
+    month = request.args.get("month") or None
+    with db_session() as db:
+        items = crud.get_invoice_candidates(db, month=month)
+        return jsonify(serialize_orm(items))
+
+
 @bp.delete("/clear/all")
 def clear_all_transactions():
     """Deletes all transactions to allow starting with a clean/empty database."""
@@ -95,7 +103,10 @@ def create_transaction():
             cat = crud.get_category(db, payload.category_id)
             if not cat:
                 return jsonify({"detail": "Categoria informada não existe"}), 400
-        tx = crud.create_transaction(db, payload)
+        try:
+            tx = crud.create_transaction(db, payload)
+        except ValueError as e:
+            return jsonify({"detail": str(e)}), 400
         return jsonify(serialize_orm(tx)), 201
 
 

@@ -164,7 +164,11 @@ function AppContent() {
         toast.success('Lançamento atualizado com sucesso!');
       } else {
         await api.createTransaction(formData);
-        toast.success('Novo lançamento registrado!');
+        toast.success(
+          formData.deduct_from_invoice_id
+            ? 'Lançamento registrado e abatido da fatura!'
+            : 'Novo lançamento registrado!'
+        );
       }
       await Promise.all([loadDashboardData(), loadTransactions()]);
     } catch (err) {

@@ -262,6 +262,67 @@ class TestFinFlowV2Backend(unittest.TestCase):
         self.assertEqual(overview.rule_50_30_20.essential_pct, 40.0)
         self.assertEqual(len(overview.upcoming_recurrences), 1)
 
+    def test_06_invoice_category_and_deduct_from_invoice(self):
+        # Create an invoice category and a R$ 500.00 fatura transaction in 2026-12
+        invoice_cat = crud.create_category(
+            self.db,
+            schemas.CategoryCreate(
+                name="Fatura Nubank",
+                type="EXPENSE",
+                color="#4F46E5",
+                icon="CreditCard",
+                is_essential=False,
+                is_invoice=True,
+            ),
+        )
+        self.assertTrue(invoice_cat.is_invoice)
+
+        invoice_tx = crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Pagamento Fatura Nubank",
+                amount=500.0,
+                date="2026-12-05",
+                type="EXPENSE",
+                category_id=invoice_cat.id,
+            ),
+        )
+
+        candidates = crud.get_invoice_candidates(self.db, month="2026-12")
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].id, invoice_tx.id)
+
+        # Deduct R$ 150.00 for Pharmacy -> invoice drops to R$ 350.00
+        crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Drogasil",
+                amount=150.0,
+                date="2026-12-06",
+                type="EXPENSE",
+                category_id=self.cat_map["Saúde & Farmácia"],
+                deduct_from_invoice_id=invoice_tx.id,
+            ),
+        )
+        refreshed_invoice = crud.get_transaction(self.db, invoice_tx.id)
+        self.assertIsNotNone(refreshed_invoice)
+        self.assertEqual(refreshed_invoice.amount, 350.0)
+
+        # Deduct remaining R$ 350.00 -> invoice is fully deducted and deleted
+        crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Supermercado",
+                amount=350.0,
+                date="2026-12-07",
+                type="EXPENSE",
+                category_id=self.cat_map["Alimentação & Mercado"],
+                deduct_from_invoice_id=invoice_tx.id,
+            ),
+        )
+        self.assertIsNone(crud.get_transaction(self.db, invoice_tx.id))
+        self.assertEqual(len(crud.get_invoice_candidates(self.db, month="2026-12")), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

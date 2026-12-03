@@ -14,6 +14,7 @@ Um sistema completo, moderno e focado em **Gestão Financeira Pessoal**, projeta
   3. **Dicionário Semântico Nacional (`KEYWORD`):** Reconhece estabelecimentos, farmácias, mercados, apps de transporte, entregas e serviços recorrentes.
   4. **Agrupamento por Similaridade em Lote (`similarity_group_id`):** Na pré-visualização da importação, agrupa lançamentos parecidos entre si e permite categorizar todos com **1 clique**.
 - **Aprendizado Ativo (Feedback Loop):** Ao alterar a categoria de uma transação na tabela, o FinFlow detecta automaticamente se existem outros lançamentos similares e oferece atualizar todos + memorizar a regra para os próximos extratos.
+- **Sinalização de Fatura & "Remover da fatura":** Marque categorias de fatura (`is_invoice`) para poder lançar gastos individuais do cartão já categorizados e abatê-los automaticamente do pagamento da fatura no mês sem duplicar despesas.
 
 ### 2. 🔁 Gestão Clara e Interativa de Custos e Receitas Recorrentes
 - **Criador Interativo com Templates e Preview Natural:** Permite cadastrar facilmente compromissos como *"R$ 100 todo dia 15 para minha namorada comprar maquiagem (PIX)"*, aluguel, assinaturas, parcelamentos ou salário fixo.

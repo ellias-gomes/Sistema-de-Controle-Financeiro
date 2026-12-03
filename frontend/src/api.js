@@ -56,6 +56,11 @@ export const api = {
     return request(`/transactions/${qs ? '?' + qs : ''}`);
   },
 
+  getInvoiceCandidates: (month) => {
+    const query = month ? `?month=${encodeURIComponent(month)}` : '';
+    return request(`/transactions/invoice-candidates${query}`);
+  },
+
   createTransaction: (data) => {
     return request('/transactions/', {
       method: 'POST',

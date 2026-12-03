@@ -73,6 +73,12 @@ def ensure_schema_migrations(target_engine=None):
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_transactions_recurring_id ON transactions (recurring_id)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_transactions_external_id ON transactions (external_id)"))
 
+        # Inspect columns of `categories`
+        cat_rows = conn.execute(text("PRAGMA table_info(categories)")).fetchall()
+        cat_existing_cols = {row[1] for row in cat_rows}
+        if "is_invoice" not in cat_existing_cols:
+            conn.execute(text("ALTER TABLE categories ADD COLUMN is_invoice BOOLEAN DEFAULT 0"))
+
     # Backfill normalized_description for existing transactions where it is NULL
     from .services.categorizer import clean_bank_description
     from .models import Transaction

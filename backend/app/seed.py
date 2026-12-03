@@ -14,6 +14,7 @@ DEFAULT_CATEGORIES = [
     {"name": "Lazer & Restaurantes", "type": "EXPENSE", "color": "#EC4899", "icon": "Utensils", "is_essential": False},
     {"name": "Assinaturas & Serviços", "type": "EXPENSE", "color": "#06B6D4", "icon": "Tv", "is_essential": False},
     {"name": "Compras Pessoais", "type": "EXPENSE", "color": "#F97316", "icon": "ShoppingBag", "is_essential": False},
+    {"name": "Fatura do Cartão", "type": "EXPENSE", "color": "#4F46E5", "icon": "CreditCard", "is_essential": False, "is_invoice": True},
     {"name": "Outros Gastos", "type": "EXPENSE", "color": "#64748B", "icon": "MoreHorizontal", "is_essential": False},
     # Receitas
     {"name": "Salário Mensal", "type": "INCOME", "color": "#10B981", "icon": "Briefcase", "is_essential": False},

@@ -13,6 +13,7 @@ class Category(Base):
     color = Column(String(20), default="#6366F1")
     icon = Column(String(50), default="Tag")
     is_essential = Column(Boolean, default=False)  # For inflation projection (essential vs lifestyle)
+    is_invoice = Column(Boolean, default=False)  # Marks credit card bill/invoice categories for deduction
     created_at = Column(DateTime, default=datetime.utcnow)
 
     transactions = relationship("Transaction", back_populates="category", passive_deletes=True)

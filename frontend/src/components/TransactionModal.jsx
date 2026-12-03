@@ -5,8 +5,10 @@ import {
   ArrowUpRight,
   Trash2,
   Repeat,
+  CreditCard,
 } from 'lucide-react';
 import { api } from '../api';
+import { formatCurrency, formatDateBR } from '../utils/formatters';
 
 export default function TransactionModal({
   isOpen,
@@ -32,6 +34,9 @@ export default function TransactionModal({
   });
 
   const [suggestion, setSuggestion] = useState(null);
+  const [removeFromInvoice, setRemoveFromInvoice] = useState(false);
+  const [invoiceCandidates, setInvoiceCandidates] = useState([]);
+  const [selectedInvoiceId, setSelectedInvoiceId] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -63,8 +68,40 @@ export default function TransactionModal({
       });
     }
     setSuggestion(null);
+    setRemoveFromInvoice(false);
+    setSelectedInvoiceId('');
     setError('');
   }, [editingTx, isOpen]);
+
+  // Fetch credit card invoice candidates for the selected month when creating a new expense
+  useEffect(() => {
+    if (!isOpen || editingTx || formData.type !== 'EXPENSE') {
+      setInvoiceCandidates([]);
+      return;
+    }
+    const monthStr = (formData.date || '').slice(0, 7);
+    if (monthStr.length !== 7) return;
+
+    let cancelled = false;
+    api
+      .getInvoiceCandidates(monthStr)
+      .then((list) => {
+        if (cancelled) return;
+        const items = Array.isArray(list) ? list : [];
+        setInvoiceCandidates(items);
+        setSelectedInvoiceId((prev) => {
+          if (prev && items.some((i) => String(i.id) === String(prev))) return prev;
+          return items.length > 0 ? String(items[0].id) : '';
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setInvoiceCandidates([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, editingTx, formData.type, formData.date]);
 
   // Debounced live category suggestion based on description similarity/rules
   useEffect(() => {
@@ -109,6 +146,10 @@ export default function TransactionModal({
       setError('Por favor, informe um valor válido');
       return;
     }
+    if (!editingTx && formData.type === 'EXPENSE' && removeFromInvoice && !selectedInvoiceId) {
+      setError('Nenhuma fatura selecionada para remover este lançamento.');
+      return;
+    }
 
     try {
       setLoading(true);
@@ -118,6 +159,10 @@ export default function TransactionModal({
         amount: parseFloat(formData.amount),
         category_id: formData.category_id ? Number(formData.category_id) : null,
         learn_rule: Boolean(formData.learn_rule && formData.category_id),
+        deduct_from_invoice_id:
+          !editingTx && formData.type === 'EXPENSE' && removeFromInvoice && selectedInvoiceId
+            ? Number(selectedInvoiceId)
+            : null,
       });
       onClose();
     } catch (err) {
@@ -343,6 +388,66 @@ export default function TransactionModal({
               className="w-full px-3 py-2 text-xs bg-surface border border-line rounded-[5px] text-ink placeholder:text-ink-muted focus:outline-none focus:border-ink resize-none transition-colors"
             />
           </div>
+
+          {/* Deduct from Credit Card Invoice Option */}
+          {!editingTx && formData.type === 'EXPENSE' && (
+            <div className="p-3 rounded-[5px] bg-subtle/60 border border-line space-y-2.5">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={removeFromInvoice}
+                  onChange={(e) => setRemoveFromInvoice(e.target.checked)}
+                  className="mt-0.5 rounded accent-[var(--ink-primary)]"
+                />
+                <div className="text-xs leading-relaxed">
+                  <span className="font-semibold text-ink inline-flex items-center gap-1.5">
+                    <CreditCard className="w-3.5 h-3.5 text-ink-secondary" />
+                    Remover da fatura
+                  </span>
+                  <span className="block text-[11px] text-ink-muted">
+                    Abate este valor da fatura do cartão no mês para categorizar o gasto sem duplicar o total.
+                  </span>
+                </div>
+              </label>
+
+              {removeFromInvoice && (
+                invoiceCandidates.length > 0 ? (
+                  <div className="space-y-1.5 pl-6">
+                    <select
+                      value={selectedInvoiceId}
+                      onChange={(e) => setSelectedInvoiceId(e.target.value)}
+                      className="ledger-input w-full"
+                    >
+                      {invoiceCandidates.map((inv) => (
+                        <option key={inv.id} value={inv.id}>
+                          {inv.description} · {formatDateBR(inv.date)} · {formatCurrency(inv.amount)}
+                        </option>
+                      ))}
+                    </select>
+                    {(() => {
+                      const targetInv = invoiceCandidates.find(
+                        (i) => String(i.id) === String(selectedInvoiceId)
+                      );
+                      const amt = parseFloat(formData.amount) || 0;
+                      if (!targetInv) return null;
+                      const after = Math.max(0, Math.round((targetInv.amount - amt) * 100) / 100);
+                      return (
+                        <p className="font-mono text-[11px] text-ink-secondary tabular-nums">
+                          {after <= 0.009
+                            ? `Fatura "${targetInv.description}" será totalmente abatida e removida.`
+                            : `Fatura após abatimento: ${formatCurrency(targetInv.amount)} → ${formatCurrency(after)}`}
+                        </p>
+                      );
+                    })()}
+                  </div>
+                ) : (
+                  <p className="pl-6 text-[11px] text-warn leading-relaxed">
+                    Nenhuma fatura encontrada nesta competência. Sinalize uma categoria como &quot;Fatura de Cartão&quot; em Categorias &amp; Regras e vincule o pagamento da fatura a ela.
+                  </p>
+                )
+              )}
+            </div>
+          )}
 
           {/* Learn Rule & Convert to Recurring */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">

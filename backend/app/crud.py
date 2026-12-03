@@ -25,12 +25,14 @@ def get_categories(db: Session, type: Optional[str] = None):
     return query.order_by(models.Category.name.asc()).all()
 
 def create_category(db: Session, category: schemas.CategoryCreate):
+    cat_type = category.type.upper()
     db_cat = models.Category(
         name=category.name.strip(),
-        type=category.type.upper(),
+        type=cat_type,
         color=category.color,
         icon=category.icon or "Tag",
-        is_essential=category.is_essential
+        is_essential=category.is_essential,
+        is_invoice=bool(getattr(category, "is_invoice", False)) if cat_type == "EXPENSE" else False,
     )
     db.add(db_cat)
     db.commit()
@@ -44,6 +46,8 @@ def update_category(db: Session, category_id: int, category_data: schemas.Catego
     data = category_data.model_dump(exclude_unset=True)
     if "type" in data and data["type"]:
         data["type"] = data["type"].upper()
+        if data["type"] == "INCOME":
+            data["is_invoice"] = False
     if "name" in data and data["name"]:
         data["name"] = data["name"].strip()
     for key, value in data.items():
@@ -112,15 +116,47 @@ def get_transactions(
 
     return query.order_by(desc(models.Transaction.date), desc(models.Transaction.id)).offset(offset).limit(limit).all()
 
+def get_invoice_candidates(db: Session, month: Optional[str] = None):
+    query = (
+        db.query(models.Transaction)
+        .join(models.Category, models.Transaction.category_id == models.Category.id)
+        .filter(
+            models.Category.is_invoice == True,
+            models.Transaction.type == "EXPENSE",
+        )
+    )
+    if month:
+        query = query.filter(models.Transaction.date.startswith(month))
+    return query.order_by(desc(models.Transaction.date), desc(models.Transaction.id)).all()
+
+
 def create_transaction(db: Session, tx: schemas.TransactionCreate):
     desc_clean = tx.description.strip()
+    tx_type = tx.type.upper()
+    tx_amount = round(float(tx.amount), 2)
+
+    deduct_id = getattr(tx, "deduct_from_invoice_id", None)
+    if deduct_id and tx_type == "EXPENSE":
+        invoice_tx = (
+            db.query(models.Transaction)
+            .filter(models.Transaction.id == deduct_id, models.Transaction.type == "EXPENSE")
+            .first()
+        )
+        if not invoice_tx:
+            raise ValueError("Fatura selecionada para abatimento não encontrada.")
+        remaining = round(float(invoice_tx.amount) - tx_amount, 2)
+        if remaining <= 0.009:
+            db.delete(invoice_tx)
+        else:
+            invoice_tx.amount = remaining
+
     db_tx = models.Transaction(
         description=desc_clean,
         normalized_description=clean_bank_description(desc_clean),
         external_id=tx.external_id,
-        amount=round(float(tx.amount), 2),
+        amount=tx_amount,
         date=tx.date,
-        type=tx.type.upper(),
+        type=tx_type,
         sub_type=tx.sub_type.upper() if tx.sub_type else "REGULAR",
         category_id=tx.category_id,
         payment_method=tx.payment_method or "PIX",
@@ -135,7 +171,7 @@ def create_transaction(db: Session, tx: schemas.TransactionCreate):
     db.refresh(db_tx)
 
     if tx.learn_rule and tx.category_id:
-        learn_or_update_rule(db, desc_clean, tx.type.upper(), tx.category_id)
+        learn_or_update_rule(db, desc_clean, tx_type, tx.category_id)
 
     return db_tx
 

@@ -50,6 +50,7 @@ export default function CategoriesView({
     color: '#0F6A4B',
     icon: 'Tag',
     is_essential: false,
+    is_invoice: false,
   });
   const [error, setError] = useState('');
 
@@ -95,6 +96,7 @@ export default function CategoriesView({
         color: cat.color,
         icon: cat.icon || 'Tag',
         is_essential: Boolean(cat.is_essential),
+        is_invoice: Boolean(cat.is_invoice),
       });
     } else {
       setEditingCategory(null);
@@ -104,6 +106,7 @@ export default function CategoriesView({
         color: PRESET_COLORS[Math.floor(Math.random() * PRESET_COLORS.length)],
         icon: 'Tag',
         is_essential: activeTab === 'EXPENSE',
+        is_invoice: false,
       });
     }
     setError('');
@@ -330,6 +333,11 @@ export default function CategoriesView({
                           ESSENCIAL
                         </span>
                       )}
+                      {cat.is_invoice && (
+                        <span className="font-mono text-[9px] uppercase tracking-wider border border-line-strong bg-subtle px-1 rounded-[2px] text-ink">
+                          FATURA
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -512,7 +520,12 @@ export default function CategoriesView({
                   <button
                     type="button"
                     onClick={() =>
-                      setFormData((prev) => ({ ...prev, type: 'INCOME', is_essential: false }))
+                      setFormData((prev) => ({
+                        ...prev,
+                        type: 'INCOME',
+                        is_essential: false,
+                        is_invoice: false,
+                      }))
                     }
                     className={`h-7 rounded-[4px] text-xs font-semibold transition-colors ${
                       formData.type === 'INCOME'
@@ -570,22 +583,39 @@ export default function CategoriesView({
                 </div>
               </div>
 
-              {/* Essential checkbox */}
+              {/* Essential & Invoice checkboxes */}
               {formData.type === 'EXPENSE' && (
-                <label className="flex items-start gap-2.5 p-3 rounded-[5px] bg-subtle/60 border border-line cursor-pointer">
-                  <input
-                    type="checkbox"
-                    id="is_essential"
-                    checked={formData.is_essential}
-                    onChange={(e) =>
-                      setFormData((prev) => ({ ...prev, is_essential: e.target.checked }))
-                    }
-                    className="mt-0.5 rounded accent-[var(--ink-primary)]"
-                  />
-                  <span className="text-xs text-ink-secondary leading-relaxed">
-                    <strong className="text-ink font-semibold">Gasto Essencial</strong> (Moradia, alimentação básica, saúde e contas fixas)
-                  </span>
-                </label>
+                <div className="space-y-2">
+                  <label className="flex items-start gap-2.5 p-3 rounded-[5px] bg-subtle/60 border border-line cursor-pointer">
+                    <input
+                      type="checkbox"
+                      id="is_essential"
+                      checked={formData.is_essential}
+                      onChange={(e) =>
+                        setFormData((prev) => ({ ...prev, is_essential: e.target.checked }))
+                      }
+                      className="mt-0.5 rounded accent-[var(--ink-primary)]"
+                    />
+                    <span className="text-xs text-ink-secondary leading-relaxed">
+                      <strong className="text-ink font-semibold">Gasto Essencial</strong> (Moradia, alimentação básica, saúde e contas fixas)
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 p-3 rounded-[5px] bg-subtle/60 border border-line cursor-pointer">
+                    <input
+                      type="checkbox"
+                      id="is_invoice"
+                      checked={formData.is_invoice}
+                      onChange={(e) =>
+                        setFormData((prev) => ({ ...prev, is_invoice: e.target.checked }))
+                      }
+                      className="mt-0.5 rounded accent-[var(--ink-primary)]"
+                    />
+                    <span className="text-xs text-ink-secondary leading-relaxed">
+                      <strong className="text-ink font-semibold">Categoria de Fatura de Cartão</strong> (Permite usar "Remover da fatura" ao lançar gastos individuais)
+                    </span>
+                  </label>
+                </div>
               )}
 
               <div className="flex justify-end gap-2 pt-3 border-t border-line">

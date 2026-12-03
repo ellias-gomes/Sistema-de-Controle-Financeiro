@@ -63,6 +63,7 @@ def serialize_orm(obj: Any) -> Any:
             "color": obj.color,
             "icon": obj.icon,
             "is_essential": bool(obj.is_essential),
+            "is_invoice": bool(getattr(obj, "is_invoice", False)),
             "created_at": _to_iso(obj.created_at),
         }
     if cls_name == "Transaction":
@@ -183,6 +184,7 @@ class CategoryCreate(SchemaMixin):
     color: str = "#6366F1"
     icon: str = "Tag"
     is_essential: bool = False
+    is_invoice: bool = False
 
     def __post_init__(self):
         if not self.name or not str(self.name).strip():
@@ -194,6 +196,7 @@ class CategoryCreate(SchemaMixin):
         self.color = str(self.color or "#6366F1")
         self.icon = str(self.icon or "Tag")
         self.is_essential = bool(self.is_essential)
+        self.is_invoice = bool(self.is_invoice) if self.type == "EXPENSE" else False
 
 
 @dataclass
@@ -203,6 +206,7 @@ class CategoryUpdate(SchemaMixin):
     color: Optional[str] = None
     icon: Optional[str] = None
     is_essential: Optional[bool] = None
+    is_invoice: Optional[bool] = None
 
     def __post_init__(self):
         if self.type is not None:
@@ -213,6 +217,8 @@ class CategoryUpdate(SchemaMixin):
             self.name = str(self.name).strip()[:100]
             if not self.name:
                 raise ValueError("O nome da categoria não pode ser vazio.")
+        if self.is_invoice is not None:
+            self.is_invoice = bool(self.is_invoice)
 
 
 # --- Categorization Rules ---
@@ -499,6 +505,7 @@ class TransactionCreate(SchemaMixin):
     categorization_source: Optional[str] = "MANUAL"
     categorization_confidence: Optional[float] = None
     learn_rule: bool = False
+    deduct_from_invoice_id: Optional[int] = None
 
     def __post_init__(self):
         if not self.description or not str(self.description).strip():
@@ -517,6 +524,7 @@ class TransactionCreate(SchemaMixin):
         self.recurring_id = _opt_int(self.recurring_id)
         self.categorization_confidence = _opt_float(self.categorization_confidence)
         self.learn_rule = bool(self.learn_rule)
+        self.deduct_from_invoice_id = _opt_int(self.deduct_from_invoice_id)
 
 
 @dataclass
