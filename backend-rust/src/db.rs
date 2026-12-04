@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
-use r2d2::{CustomizeConnection, Pool, PooledConnection};
-use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, Connection, Row};
 
 use crate::error::AppResult;
@@ -11,16 +11,57 @@ use crate::services::categorizer::clean_bank_description;
 use crate::services::recurrences::compute_equivalent_amounts;
 use crate::utils::{to_iso_timestamp, utc_now_db};
 
-pub type DbPool = Pool<SqliteConnectionManager>;
-pub type DbConn = PooledConnection<SqliteConnectionManager>;
-
-#[derive(Debug)]
-struct SqliteCustomizer {
+struct PoolInner {
+    db_path: Option<PathBuf>,
     enable_wal: bool,
+    max_size: usize,
+    created: usize,
+    idle: Vec<Connection>,
 }
 
-impl CustomizeConnection<Connection, rusqlite::Error> for SqliteCustomizer {
-    fn on_acquire(&self, conn: &mut Connection) -> Result<(), rusqlite::Error> {
+/// Lightweight, `std`-only SQLite connection pool (avoids `r2d2` / `parking_lot`
+/// which invoke `futex_time64` on 32-bit ARMv7 Android and trigger `SIGSYS`).
+#[derive(Clone)]
+pub struct DbPool {
+    state: Arc<(Mutex<PoolInner>, Condvar)>,
+}
+
+pub struct DbConn {
+    conn: Option<Connection>,
+    pool: DbPool,
+}
+
+impl Deref for DbConn {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("DbConn already returned to pool")
+    }
+}
+
+impl DerefMut for DbConn {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("DbConn already returned to pool")
+    }
+}
+
+impl Drop for DbConn {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let (lock, cvar) = &*self.pool.state;
+            if let Ok(mut guard) = lock.lock() {
+                guard.idle.push(conn);
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+impl DbPool {
+    fn open_connection(db_path: Option<&Path>, enable_wal: bool) -> AppResult<Connection> {
+        let conn = match db_path {
+            Some(path) => Connection::open(path)?,
+            None => Connection::open_in_memory()?,
+        };
         let mut pragmas = String::from(
             "PRAGMA foreign_keys = ON;\
              PRAGMA busy_timeout = 5000;\
@@ -28,11 +69,51 @@ impl CustomizeConnection<Connection, rusqlite::Error> for SqliteCustomizer {
              PRAGMA temp_store = MEMORY;\
              PRAGMA cache_size = -16000;",
         );
-        if self.enable_wal {
+        if enable_wal {
             pragmas.push_str("PRAGMA journal_mode = WAL;");
         }
         conn.execute_batch(&pragmas)?;
-        Ok(())
+        Ok(conn)
+    }
+
+    pub fn get(&self) -> AppResult<DbConn> {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| crate::error::AppError::internal("Pool de conexões corrompido"))?;
+
+        loop {
+            if let Some(conn) = guard.idle.pop() {
+                return Ok(DbConn {
+                    conn: Some(conn),
+                    pool: self.clone(),
+                });
+            }
+            if guard.created < guard.max_size {
+                let path = guard.db_path.clone();
+                let wal = guard.enable_wal;
+                guard.created += 1;
+                drop(guard);
+                match Self::open_connection(path.as_deref(), wal) {
+                    Ok(conn) => {
+                        return Ok(DbConn {
+                            conn: Some(conn),
+                            pool: self.clone(),
+                        });
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = lock.lock() {
+                            g.created = g.created.saturating_sub(1);
+                            cvar.notify_one();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            guard = cvar
+                .wait(guard)
+                .map_err(|_| crate::error::AppError::internal("Pool de conexões corrompido"))?;
+        }
     }
 }
 
@@ -45,11 +126,18 @@ pub fn init_pool(db_path: &Path) -> AppResult<DbPool> {
         })?;
     }
 
-    let manager = SqliteConnectionManager::file(db_path);
-    let pool = Pool::builder()
-        .max_size(16)
-        .connection_customizer(Box::new(SqliteCustomizer { enable_wal: true }))
-        .build(manager)?;
+    let pool = DbPool {
+        state: Arc::new((
+            Mutex::new(PoolInner {
+                db_path: Some(db_path.to_path_buf()),
+                enable_wal: true,
+                max_size: 16,
+                created: 0,
+                idle: Vec::with_capacity(4),
+            }),
+            Condvar::new(),
+        )),
+    };
 
     {
         let conn = pool.get()?;
@@ -61,12 +149,19 @@ pub fn init_pool(db_path: &Path) -> AppResult<DbPool> {
 }
 
 pub fn init_in_memory_pool() -> AppResult<DbPool> {
-    let manager = SqliteConnectionManager::memory();
     // Single connection so all callers share the exact same in-memory SQLite database.
-    let pool = Pool::builder()
-        .max_size(1)
-        .connection_customizer(Box::new(SqliteCustomizer { enable_wal: false }))
-        .build(manager)?;
+    let pool = DbPool {
+        state: Arc::new((
+            Mutex::new(PoolInner {
+                db_path: None,
+                enable_wal: false,
+                max_size: 1,
+                created: 0,
+                idle: Vec::with_capacity(1),
+            }),
+            Condvar::new(),
+        )),
+    };
 
     {
         let conn = pool.get()?;

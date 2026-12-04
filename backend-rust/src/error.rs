@@ -55,12 +55,6 @@ impl From<rusqlite::Error> for AppError {
     }
 }
 
-impl From<r2d2::Error> for AppError {
-    fn from(err: r2d2::Error) -> Self {
-        AppError::Internal(format!("Erro de conexão ao banco: {}", err))
-    }
-}
-
 impl From<tokio::task::JoinError> for AppError {
     fn from(err: tokio::task::JoinError) -> Self {
         AppError::Internal(format!("Erro interno de execução: {}", err))
