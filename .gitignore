@@ -1,8 +1,13 @@
 # Banco de dados local e variáveis de ambiente
 backend/financeiro.db
 *.db
+*.db-wal
+*.db-shm
 .env
 .env.*
+
+# Rust
+backend-rust/target/
 
 # Python
 __pycache__/

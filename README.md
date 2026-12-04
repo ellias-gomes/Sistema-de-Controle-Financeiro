@@ -32,8 +32,9 @@ Um sistema completo, moderno e focado em **Gestão Financeira Pessoal**, projeta
 
 ## 🛠️ Stack Tecnológico
 
-* **Banco de Dados:** SQLite (`backend/financeiro.db`) com migração automática e não-destrutiva na inicialização.
-* **Backend:** Python 3.12+ + Flask + Waitress + SQLAlchemy 2 (100% Python puro, compatível com ARM / Termux).
+* **Banco de Dados:** SQLite (`backend/financeiro.db`) com migração automática e não-destrutiva na inicialização (100% compartilhado entre Rust e Python).
+* **Backend (Alta Performance — Rust):** Rust + Axum + Tokio + SQLite (`rusqlite` bundled + pool `r2d2` em modo WAL) + compressão Brotli/Gzip — binário único servindo API + `frontend/dist/`.
+* **Backend (Fallback — Python):** Python 3.12+ + Flask + Waitress + SQLAlchemy 2 (100% Python puro, compatível com ARM / Termux).
 * **Frontend:** React 18 + Vite + Tailwind CSS + Recharts + Lucide Icons (build estático em `frontend/dist/`).
 
 ---
@@ -89,9 +90,20 @@ controle_financeiro/
 │   │   │   └── categoryIcons.jsx        # Mapa dinâmico de ícones Lucide
 │   │   ├── api.js
 │   │   └── App.jsx
+├── backend-rust/                    # Versão em Rust (Axum + SQLite nativo) com 100% de paridade
+│   ├── Cargo.toml
+│   ├── src/
+│   │   ├── main.rs                  # Servidor Axum + SPA + CORS + compressão + graceful shutdown
+│   │   ├── db.rs                    # Pool SQLite WAL, migrações idempotentes e seed padrão
+│   │   ├── services/                # Motor de similaridade, recorrências, OFX/CSV e analytics SQL
+│   │   └── routes/                  # Endpoints REST 100% compatíveis com o frontend React
+│   └── tests/
+│       └── integration_tests.rs     # Suíte completa de testes de integração HTTP + motor
 ├── PLANO_DESENVOLVIMENTO.md         # Especificação técnica e arquitetura detalhada
-├── start.sh                         # Inicialização rápida Linux / macOS
-├── start.bat                        # Inicialização rápida Windows
+├── start-rust.sh                    # Inicialização rápida em Rust (Linux / Termux / macOS)
+├── start-rust.bat                   # Inicialização rápida em Rust (Windows)
+├── start.sh                         # Inicialização rápida em Python (Linux / macOS)
+├── start.bat                        # Inicialização rápida em Python (Windows)
 └── README.md
 ```
 
@@ -99,7 +111,23 @@ controle_financeiro/
 
 ## 🚀 Como Executar Localmente
 
-### Execução Automática com 1 Comando
+### ⚡ Execução em Rust (Recomendado — Alta Performance)
+
+Compila automaticamente o binário `--release` na primeira execução e sobe o processo único servindo API + `frontend/dist` usando o mesmo `backend/financeiro.db`:
+
+No Linux / Termux / macOS:
+```bash
+PORT=8080 ./start-rust.sh
+```
+
+No Windows:
+```cmd
+start-rust.bat
+```
+
+Variáveis de ambiente opcionais: `HOST` (padrão `0.0.0.0`), `PORT` (padrão `8080`), `DB_PATH` (padrão `backend/financeiro.db`) e `FRONTEND_DIST` (padrão `frontend/dist`).
+
+### 🐍 Execução em Python (Fallback)
 
 No terminal Linux / Termux / macOS (processo único servindo backend + `frontend/dist` na porta `$PORT`):
 ```bash
@@ -116,6 +144,12 @@ start.bat
 
 ### Executando os Testes Automatizados
 
+**Rust:**
+```bash
+cd backend-rust && cargo test
+```
+
+**Python:**
 ```bash
 ./venv/bin/python -m unittest discover -s backend/tests -v
 ```

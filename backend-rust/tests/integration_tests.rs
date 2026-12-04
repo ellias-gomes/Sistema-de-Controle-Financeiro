@@ -1,0 +1,1102 @@
+use std::path::PathBuf;
+
+use axum::{
+    body::Body,
+    http::{header, Method, Request, StatusCode},
+};
+use finflow_backend::db::{ensure_schema_migrations, init_in_memory_pool};
+use finflow_backend::routes::{build_app, AppState};
+use finflow_backend::services::categorizer::{
+    clean_bank_description, compute_similarity, learn_or_update_rule, sequence_matcher_ratio,
+    CategorizationEngine,
+};
+use finflow_backend::services::statement_parser::process_statement_file;
+use http_body_util::BodyExt;
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+fn test_app() -> (
+    tower_http::normalize_path::NormalizePath<axum::Router>,
+    finflow_backend::db::DbPool,
+) {
+    let pool = init_in_memory_pool().expect("in-memory pool");
+    let state = AppState {
+        pool: pool.clone(),
+        frontend_dist: PathBuf::from("../frontend/dist"),
+    };
+    (build_app(state), pool)
+}
+
+async fn send_json(
+    app: &tower_http::normalize_path::NormalizePath<axum::Router>,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let req_builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+
+    let req = match body {
+        Some(v) => req_builder
+            .body(Body::from(serde_json::to_vec(&v).unwrap()))
+            .unwrap(),
+        None => req_builder.body(Body::empty()).unwrap(),
+    };
+
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json_val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::String(
+            String::from_utf8_lossy(&bytes).to_string(),
+        ))
+    };
+    (status, json_val)
+}
+
+async fn get_cat_id(
+    app: &tower_http::normalize_path::NormalizePath<axum::Router>,
+    name: &str,
+) -> i64 {
+    let (status, cats) = send_json(app, Method::GET, "/api/categories/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    cats.as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("Category '{}' not found", name))["id"]
+        .as_i64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_01_legacy_migration_and_category_delete_preserves_transactions() {
+    // Test idempotent migration on a legacy schema missing new columns
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE categories (
+            id INTEGER PRIMARY KEY,
+            name VARCHAR(100) NOT NULL,
+            type VARCHAR(20) NOT NULL,
+            color VARCHAR(20),
+            icon VARCHAR(50),
+            is_essential BOOLEAN,
+            created_at DATETIME
+        );
+        CREATE TABLE transactions (
+            id INTEGER PRIMARY KEY,
+            description VARCHAR(255) NOT NULL,
+            amount FLOAT NOT NULL,
+            date VARCHAR(10) NOT NULL,
+            type VARCHAR(20) NOT NULL,
+            sub_type VARCHAR(30) NOT NULL,
+            payment_method VARCHAR(50),
+            notes TEXT,
+            created_at DATETIME,
+            category_id INTEGER
+        );
+        INSERT INTO transactions (description, amount, date, type, sub_type)
+        VALUES ('PIX ENVIADO - DROGASIL 05/10', 45.0, '2026-10-05', 'EXPENSE', 'REGULAR');",
+    )
+    .unwrap();
+    ensure_schema_migrations(&conn).unwrap();
+
+    let norm: String = conn
+        .query_row(
+            "SELECT normalized_description FROM transactions WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(norm, "drogasil");
+
+    // HTTP test: create category + transaction, delete category -> transaction survives with category_id = null
+    let (app, _) = test_app();
+    let (st, cat) = send_json(
+        &app,
+        Method::POST,
+        "/api/categories/",
+        Some(json!({
+            "name": "Temp Categoria",
+            "type": "EXPENSE",
+            "color": "#123456",
+            "icon": "Tag",
+            "is_essential": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cat_id = cat["id"].as_i64().unwrap();
+
+    let (st, tx) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Compra Teste",
+            "amount": 50.0,
+            "date": "2026-11-10",
+            "type": "EXPENSE",
+            "category_id": cat_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(tx["category_id"], cat_id);
+    assert_eq!(tx["normalized_description"], "compra teste");
+    let tx_id = tx["id"].as_i64().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/categories/{}", cat_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, surviving_tx) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transactions/{}", tx_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(surviving_tx["category_id"].is_null());
+}
+
+#[tokio::test]
+async fn test_02_bank_description_cleaning_and_similarity_engine() {
+    let cleaned = clean_bank_description("PIX ENVIADO - Maria Clara Maquiagem 15/10 *4829");
+    assert!(
+        cleaned.contains("maria clara maquiagem"),
+        "cleaned was: {}",
+        cleaned
+    );
+
+    let cleaned_drogasil = clean_bank_description("COMPRA CARTAO *1234 DROGASIL 05/10");
+    assert_eq!(cleaned_drogasil, "drogasil");
+
+    // Verify SequenceMatcher parity
+    let ratio = sequence_matcher_ratio("drogasil", "drogasil");
+    assert!((ratio - 1.0).abs() < 1e-9);
+    assert!(compute_similarity("drogasil", "drogasil", Some(92.0), Some(89.90)) >= 0.99);
+
+    let (app, pool) = test_app();
+    let saude_id = get_cat_id(&app, "Saúde & Farmácia").await;
+    let compras_id = get_cat_id(&app, "Compras Pessoais").await;
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions",
+        Some(json!({
+            "description": "Drogasil Filial 42",
+            "amount": 89.90,
+            "date": "2026-10-05",
+            "type": "EXPENSE",
+            "category_id": saude_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, pred) = send_json(
+        &app,
+        Method::POST,
+        "/api/categorization/suggest",
+        Some(json!({
+            "description": "COMPRA NO DEBITO *9912 DROGASIL 12/11",
+            "type": "EXPENSE",
+            "amount": 92.00
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pred["category_id"], saude_id);
+    assert_eq!(pred["source"], "SIMILARITY");
+    assert!(pred["confidence"].as_f64().unwrap() >= 0.85);
+
+    // Learn user rule and verify Tier-1 priority
+    {
+        let conn = pool.get().unwrap();
+        learn_or_update_rule(
+            &conn,
+            "PIX ENVIADO ANA BEATRIZ",
+            "EXPENSE",
+            compras_id,
+            None,
+            "CONTAINS",
+        )
+        .unwrap();
+        let engine = CategorizationEngine::new(&conn).unwrap();
+        let pred_rule = engine.predict("PIX ENVIADO - ANA BEATRIZ 15/11", "EXPENSE", Some(100.0));
+        assert_eq!(pred_rule.category_id, Some(compras_id));
+        assert_eq!(pred_rule.source, "RULE");
+        assert_eq!(pred_rule.confidence, 1.0);
+    }
+}
+
+#[tokio::test]
+async fn test_03_duplicate_detection_avoids_pix_prefix_false_positives_and_ofx() {
+    let (app, pool) = test_app();
+    let outros_id = get_cat_id(&app, "Outros Gastos").await;
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "PIX ENVIADO - JOAO SILVA",
+            "amount": 100.0,
+            "date": "2026-11-10",
+            "type": "EXPENSE",
+            "category_id": outros_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let csv_content = "Data;Descricao;Valor\n\
+         10/11/2026;PIX ENVIADO - JOAO SILVA;-100,00\n\
+         10/11/2026;PIX ENVIADO - MARIA CLARA;-100,00\n";
+
+    let conn = pool.get().unwrap();
+    let parsed = process_statement_file(csv_content.as_bytes(), "extrato.csv", &conn).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert!(parsed[0].is_duplicate);
+    assert!(!parsed[1].is_duplicate);
+
+    // Also test OFX parsing
+    let ofx_content = "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>\
+        <STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261112120000<TRNAMT>-49.90<FITID>FIT999<MEMO>NETFLIX ASSINATURA\
+        <STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261105120000<TRNAMT>5000.00<FITID>FIT1000<NAME>SALARIO EMPRESA\
+        </BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>";
+    let ofx_parsed = process_statement_file(ofx_content.as_bytes(), "banco.ofx", &conn).unwrap();
+    assert_eq!(ofx_parsed.len(), 2);
+    assert_eq!(ofx_parsed[0].tx_type, "EXPENSE");
+    assert_eq!(ofx_parsed[0].amount, 49.90);
+    assert_eq!(ofx_parsed[0].date, "2026-11-12");
+    assert_eq!(ofx_parsed[0].external_id.as_deref(), Some("FIT999"));
+    assert_eq!(ofx_parsed[1].tx_type, "INCOME");
+    assert_eq!(ofx_parsed[1].sub_type, "SALARY");
+}
+
+#[tokio::test]
+async fn test_04_recurring_cost_day_15_lifecycle_and_statement_reconciliation() {
+    let (app, pool) = test_app();
+    let compras_id = get_cat_id(&app, "Compras Pessoais").await;
+
+    let (st, rec_out) = send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences/",
+        Some(json!({
+            "title": "Maquiagem da Namorada",
+            "description": "PIX Namorada Maquiagem",
+            "match_keywords": "maria clara, maquiagem, namorada",
+            "amount": 100.0,
+            "is_variable_amount": false,
+            "type": "EXPENSE",
+            "sub_type": "REGULAR",
+            "category_id": compras_id,
+            "payment_method": "PIX",
+            "kind": "FIXED_PERSONAL",
+            "frequency": "MONTHLY",
+            "day_of_month": 15,
+            "start_date": "2026-01-01"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(rec_out["monthly_equivalent"], 100.0);
+    assert_eq!(rec_out["annualized_amount"], 1200.0);
+    let rec_id = rec_out["id"].as_i64().unwrap();
+
+    // Month overview 2026-11
+    let (st, summary_nov) = send_json(
+        &app,
+        Method::GET,
+        "/api/recurrences/month-overview?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(summary_nov["total_fixed_expenses"], 100.0);
+    assert_eq!(summary_nov["pending_expenses"], 100.0);
+    assert_eq!(summary_nov["occurrences"].as_array().unwrap().len(), 1);
+    assert_eq!(summary_nov["occurrences"][0]["due_date"], "2026-11-15");
+
+    // Confirm 2026-11
+    let (st, tx_confirmed) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/recurrences/{}/confirm", rec_id),
+        Some(json!({
+            "period": "2026-11",
+            "date": "2026-11-15",
+            "actual_amount": 100.0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tx_confirmed["recurring_id"], rec_id);
+    assert_eq!(tx_confirmed["amount"], 100.0);
+
+    let (_, summary_nov_after) = send_json(
+        &app,
+        Method::GET,
+        "/api/recurrences/month-overview?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(summary_nov_after["paid_expenses"], 100.0);
+    assert_eq!(summary_nov_after["pending_expenses"], 0.0);
+    assert_eq!(summary_nov_after["occurrences"][0]["status"], "PAID");
+
+    // Skip 2026-12
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/recurrences/{}/skip", rec_id),
+        Some(json!({
+            "period": "2026-12",
+            "reason": "Presente de Natal antecipado"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, summary_dec) = send_json(
+        &app,
+        Method::GET,
+        "/api/recurrences/month-overview?month=2026-12",
+        None,
+    )
+    .await;
+    assert_eq!(summary_dec["occurrences"][0]["status"], "SKIPPED");
+    assert_eq!(summary_dec["pending_expenses"], 0.0);
+
+    // Unskip 2026-12
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/recurrences/{}/skip/2026-12", rec_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Statement reconciliation for 2026-10
+    let csv_oct = "Data;Descricao;Valor\n\
+         15/10/2026;PIX ENVIADO - MARIA CLARA MAQUIAGEM;-100,00\n";
+    let conn = pool.get().unwrap();
+    let parsed_oct = process_statement_file(csv_oct.as_bytes(), "outubro.csv", &conn).unwrap();
+    assert_eq!(parsed_oct.len(), 1);
+    assert_eq!(parsed_oct[0].recurring_id, Some(rec_id));
+    assert_eq!(parsed_oct[0].recurring_period.as_deref(), Some("2026-10"));
+    assert_eq!(parsed_oct[0].category_id, Some(compras_id));
+    assert_eq!(parsed_oct[0].categorization_source, "RECURRING");
+}
+
+#[tokio::test]
+async fn test_05_dashboard_overview_safe_to_spend_and_50_30_20() {
+    let (app, _) = test_app();
+    let sal_id = get_cat_id(&app, "Salário Mensal").await;
+    let moradia_id = get_cat_id(&app, "Moradia & Contas").await;
+    let compras_id = get_cat_id(&app, "Compras Pessoais").await;
+
+    send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Salário Mensal",
+            "amount": 5000.0,
+            "date": "2026-11-05",
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id
+        })),
+    )
+    .await;
+
+    send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Aluguel",
+            "amount": 2000.0,
+            "date": "2026-11-06",
+            "type": "EXPENSE",
+            "category_id": moradia_id
+        })),
+    )
+    .await;
+
+    send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences/",
+        Some(json!({
+            "title": "Maquiagem Namorada",
+            "amount": 100.0,
+            "type": "EXPENSE",
+            "category_id": compras_id,
+            "kind": "FIXED_PERSONAL",
+            "frequency": "MONTHLY",
+            "day_of_month": 15,
+            "start_date": "2026-01-01"
+        })),
+    )
+    .await;
+
+    let (st, overview) = send_json(
+        &app,
+        Method::GET,
+        "/api/dashboard/overview?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(overview["month_income"], 5000.0);
+    assert_eq!(overview["month_expense"], 2000.0);
+    assert_eq!(overview["month_net"], 3000.0);
+    assert_eq!(overview["pending_recurring_expenses"], 100.0);
+    assert_eq!(overview["safe_to_spend"], 2900.0);
+    assert_eq!(overview["projected_month_net"], 2900.0);
+    assert_eq!(overview["rule_50_30_20"]["essential_pct"], 40.0);
+    assert_eq!(overview["upcoming_recurrences"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["monthly_trend"].as_array().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn test_06_invoice_category_and_deduct_from_invoice() {
+    let (app, _) = test_app();
+    let saude_id = get_cat_id(&app, "Saúde & Farmácia").await;
+    let mercado_id = get_cat_id(&app, "Alimentação & Mercado").await;
+
+    let (st, invoice_cat) = send_json(
+        &app,
+        Method::POST,
+        "/api/categories/",
+        Some(json!({
+            "name": "Fatura Nubank",
+            "type": "EXPENSE",
+            "color": "#4F46E5",
+            "icon": "CreditCard",
+            "is_essential": false,
+            "is_invoice": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(invoice_cat["is_invoice"], true);
+    let invoice_cat_id = invoice_cat["id"].as_i64().unwrap();
+
+    let (st, invoice_tx) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Pagamento Fatura Nubank",
+            "amount": 500.0,
+            "date": "2026-12-05",
+            "type": "EXPENSE",
+            "category_id": invoice_cat_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let invoice_tx_id = invoice_tx["id"].as_i64().unwrap();
+
+    let (st, candidates) = send_json(
+        &app,
+        Method::GET,
+        "/api/transactions/invoice-candidates?month=2026-12",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(candidates.as_array().unwrap().len(), 1);
+    assert_eq!(candidates[0]["id"], invoice_tx_id);
+
+    // Deduct R$ 150 -> invoice drops to R$ 350
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Drogasil",
+            "amount": 150.0,
+            "date": "2026-12-06",
+            "type": "EXPENSE",
+            "category_id": saude_id,
+            "deduct_from_invoice_id": invoice_tx_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, refreshed) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transactions/{}", invoice_tx_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(refreshed["amount"], 350.0);
+
+    // Deduct remaining R$ 350 -> invoice is deleted
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Supermercado",
+            "amount": 350.0,
+            "date": "2026-12-07",
+            "type": "EXPENSE",
+            "category_id": mercado_id,
+            "deduct_from_invoice_id": invoice_tx_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transactions/{}", invoice_tx_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (_, candidates_after) = send_json(
+        &app,
+        Method::GET,
+        "/api/transactions/invoice-candidates?month=2026-12",
+        None,
+    )
+    .await;
+    assert_eq!(candidates_after.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_07_budgets_projections_rules_and_bulk_api_parity() {
+    let (app, _) = test_app();
+    let mercado_id = get_cat_id(&app, "Alimentação & Mercado").await;
+    let moradia_id = get_cat_id(&app, "Moradia & Contas").await;
+    let sal_id = get_cat_id(&app, "Salário Mensal").await;
+
+    // Health + CORS + Cache headers check
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+        "*"
+    );
+    assert!(resp.headers().get(header::CACHE_CONTROL).is_some());
+
+    // OPTIONS preflight
+    let opt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/transactions/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_resp.status(), StatusCode::OK);
+
+    // Create income & expenses across 2 months
+    send_json(
+        &app,
+        Method::POST,
+        "/api/transactions",
+        Some(json!({
+            "description": "Salário",
+            "amount": 6000.0,
+            "date": "2026-11-05",
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id
+        })),
+    )
+    .await;
+    let (_, tx_m) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions",
+        Some(json!({
+            "description": "Supermercado Assai",
+            "amount": 900.0,
+            "date": "2026-11-10",
+            "type": "EXPENSE",
+            "category_id": mercado_id
+        })),
+    )
+    .await;
+    send_json(
+        &app,
+        Method::POST,
+        "/api/transactions",
+        Some(json!({
+            "description": "Aluguel Apartamento",
+            "amount": 2000.0,
+            "date": "2026-10-05",
+            "type": "EXPENSE",
+            "category_id": moradia_id
+        })),
+    )
+    .await;
+
+    // Set budget on Mercado (R$ 1000 -> spent 900 -> 90% -> warning)
+    let (st, b) = send_json(
+        &app,
+        Method::POST,
+        "/api/budgets/",
+        Some(json!({ "category_id": mercado_id, "monthly_limit": 1000.0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(b["monthly_limit"], 1000.0);
+
+    let (st, b_sum) = send_json(
+        &app,
+        Method::GET,
+        "/api/budgets/summary?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(b_sum["categories_with_budget"], 1);
+    assert_eq!(b_sum["categories_warning"], 1);
+    assert_eq!(b_sum["overall_percentage"], 90.0);
+
+    // Delete budget
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/budgets/{}", mercado_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Inflation projection (POST & GET)
+    let (st, inf_post) = send_json(
+        &app,
+        Method::POST,
+        "/api/projections/inflation",
+        Some(json!({
+            "annual_rate": 6.0,
+            "months_ahead": 12,
+            "lookback_months": 3,
+            "include_discretionary": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inf_post["projected_months"].as_array().unwrap().len(), 12);
+    assert!(inf_post["total_extra_cost_period"].as_f64().unwrap() > 0.0);
+
+    let (st, inf_get) = send_json(
+        &app,
+        Method::GET,
+        "/api/projections/inflation?annual_rate=6&months_ahead=6",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inf_get["projected_months"].as_array().unwrap().len(), 6);
+
+    // Emergency fund
+    let (st, ef) = send_json(
+        &app,
+        Method::GET,
+        "/api/projections/emergency-fund?lookback_months=3&annual_rate=4.5&custom_liquid_assets=10000",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ef["current_liquid_assets"], 10000.0);
+    assert_eq!(ef["targets"].as_array().unwrap().len(), 3);
+
+    // Create categorization rule with apply_to_existing + uncategorized tx
+    let (_, uncat_tx) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions",
+        Some(json!({
+            "description": "UBER *TRIP 12345",
+            "amount": 32.5,
+            "date": "2026-11-15",
+            "type": "EXPENSE"
+        })),
+    )
+    .await;
+    assert!(uncat_tx["category_id"].is_null());
+
+    // Reprocess uncategorized -> should auto-categorize UBER via KEYWORD
+    let (st, reproc) = send_json(
+        &app,
+        Method::POST,
+        "/api/categorization/reprocess-uncategorized",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reproc["categorized_count"], 1);
+
+    // Partial PUT update clearing category_id explicitly to null
+    let tx_m_id = tx_m["id"].as_i64().unwrap();
+    let (st, updated_tx) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/transactions/{}", tx_m_id),
+        Some(json!({ "category_id": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(updated_tx["category_id"].is_null());
+    assert_eq!(updated_tx["description"], "Supermercado Assai");
+
+    // Bulk categorize + save rule
+    let (st, bulk_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/categorization/apply-bulk",
+        Some(json!({
+            "transaction_ids": [tx_m_id],
+            "category_id": mercado_id,
+            "save_rule": true,
+            "description_for_rule": "Supermercado Assai",
+            "transaction_type": "EXPENSE"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bulk_res["updated_count"], 1);
+    assert!(bulk_res["rule_id"].as_i64().is_some());
+
+    // Multipart upload /api/import/parse + /api/import/confirm
+    let boundary = "----FinFlowTestBoundary";
+    let body_str = format!(
+        "--{b}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"extrato.csv\"\r\n\
+         Content-Type: text/csv\r\n\r\n\
+         Data;Descricao;Valor\n\
+         18/11/2026;IFOOD *PEDIDO 8821;-65,50\r\n\
+         --{b}--\r\n",
+        b = boundary
+    );
+    let mp_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/import/parse")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={}", boundary),
+        )
+        .body(Body::from(body_str))
+        .unwrap();
+    let mp_resp = app.clone().oneshot(mp_req).await.unwrap();
+    assert_eq!(mp_resp.status(), StatusCode::OK);
+    let mp_bytes = mp_resp.into_body().collect().await.unwrap().to_bytes();
+    let mp_json: Value = serde_json::from_slice(&mp_bytes).unwrap();
+    assert_eq!(mp_json["total_found"], 1);
+    assert_eq!(mp_json["transactions"][0]["amount"], 65.5);
+
+    let (st, conf_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/import/confirm",
+        Some(json!({
+            "transactions": mp_json["transactions"],
+            "learn_rules_from_manual": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(conf_res["imported_count"], 1);
+
+    // Unknown API route returns 404 JSON
+    let (st, nf) = send_json(&app, Method::GET, "/api/does-not-exist", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(nf["detail"], "Not Found");
+}
+
+#[tokio::test]
+async fn test_08_recurrence_frequencies_installments_and_candidates() {
+    let (app, _) = test_app();
+    let assinaturas_id = get_cat_id(&app, "Assinaturas & Serviços").await;
+    let moradia_id = get_cat_id(&app, "Moradia & Contas").await;
+
+    // Installment recurrence (3 installments starting 2026-10)
+    let (st, inst) = send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences/",
+        Some(json!({
+            "title": "Parcela Notebook",
+            "amount": 500.0,
+            "type": "EXPENSE",
+            "category_id": assinaturas_id,
+            "kind": "INSTALLMENT",
+            "frequency": "MONTHLY",
+            "day_of_month": 10,
+            "start_date": "2026-10-01",
+            "total_installments": 3
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inst_id = inst["id"].as_i64().unwrap();
+
+    // Biweekly recurrence
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences",
+        Some(json!({
+            "title": "Quinzenal",
+            "amount": 200.0,
+            "type": "EXPENSE",
+            "category_id": moradia_id,
+            "frequency": "BIWEEKLY",
+            "day_of_month": 5,
+            "start_date": "2026-01-01"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Month 2026-12 should be installment 3/3 + 2 biweekly occurrences = 3 occurrences
+    let (st, ov_dec) = send_json(
+        &app,
+        Method::GET,
+        "/api/recurrences/month-overview?month=2026-12",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let occs = ov_dec["occurrences"].as_array().unwrap();
+    assert_eq!(occs.len(), 3);
+    let inst_occ = occs.iter().find(|o| o["recurring_id"] == inst_id).unwrap();
+    assert_eq!(inst_occ["installment_label"], "3/3");
+
+    // Month 2027-01 -> installment finished (only 2 biweekly occurrences)
+    let (_, ov_jan) = send_json(
+        &app,
+        Method::GET,
+        "/api/recurrences/month-overview?month=2027-01",
+        None,
+    )
+    .await;
+    assert_eq!(ov_jan["occurrences"].as_array().unwrap().len(), 2);
+
+    // Update recurrence (pause) and verify active_only filter
+    let (st, paused) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/recurrences/{}", inst_id),
+        Some(json!({ "is_active": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(paused["is_active"], false);
+
+    let (_, active_list) = send_json(
+        &app,
+        Method::GET,
+        "/api/recurrences/?active_only=true",
+        None,
+    )
+    .await;
+    assert_eq!(active_list.as_array().unwrap().len(), 1);
+
+    // Candidate detection across 2 months
+    for (d, amt) in [("2026-09-12", 55.90), ("2026-10-12", 55.90), ("2026-11-12", 55.90)] {
+        send_json(
+            &app,
+            Method::POST,
+            "/api/transactions/",
+            Some(json!({
+                "description": "SPOTIFY PREMIUM FAMILIA",
+                "amount": amt,
+                "date": d,
+                "type": "EXPENSE",
+                "category_id": assinaturas_id
+            })),
+        )
+        .await;
+    }
+    let (st, cands) = send_json(&app, Method::GET, "/api/recurrences/candidates", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = cands.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["months_count"], 3);
+    assert_eq!(arr[0]["typical_day_of_month"], 12);
+}
+
+#[tokio::test]
+async fn test_09_rules_crud_apply_to_existing_similar_and_bulk_delete() {
+    let (app, _) = test_app();
+    let lazer_id = get_cat_id(&app, "Lazer & Restaurantes").await;
+
+    let (_, tx1) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "CINEMARK SHOPPING 10/11",
+            "amount": 48.0,
+            "date": "2026-11-10",
+            "type": "EXPENSE"
+        })),
+    )
+    .await;
+    let (_, tx2) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "CINEMARK SHOPPING 20/11",
+            "amount": 52.0,
+            "date": "2026-11-20",
+            "type": "EXPENSE"
+        })),
+    )
+    .await;
+    let tx1_id = tx1["id"].as_i64().unwrap();
+    let tx2_id = tx2["id"].as_i64().unwrap();
+
+    // Find similar existing
+    let (st, sim) = send_json(
+        &app,
+        Method::POST,
+        "/api/categorization/similar-existing",
+        Some(json!({
+            "description": "CINEMARK SHOPPING 10/11",
+            "type": "EXPENSE",
+            "exclude_tx_id": tx1_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sim["count"], 1);
+    assert_eq!(sim["items"][0]["id"], tx2_id);
+
+    // Create rule with apply_to_existing = true
+    let (st, rule) = send_json(
+        &app,
+        Method::POST,
+        "/api/categorization/rules",
+        Some(json!({
+            "pattern": "cinemark",
+            "category_id": lazer_id,
+            "match_type": "CONTAINS",
+            "transaction_type": "EXPENSE",
+            "apply_to_existing": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(rule["hits_count"], 2);
+    assert_eq!(rule["usage_count"], 2);
+    let rule_id = rule["id"].as_i64().unwrap();
+
+    // Update & delete rule
+    let (st, rule_upd) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/categorization/rules/{}", rule_id),
+        Some(json!({ "is_active": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rule_upd["is_active"], false);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/categorization/rules/{}", rule_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // Search + bulk-delete + clear/all
+    let (st, found) = send_json(
+        &app,
+        Method::GET,
+        "/api/transactions/?search=cinemark&month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(found.as_array().unwrap().len(), 2);
+
+    let (st, bdel) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/bulk-delete",
+        Some(json!({ "transaction_ids": [tx1_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bdel["count"], 1);
+
+    let (st, clr) = send_json(&app, Method::DELETE, "/api/transactions/clear/all", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(clr["count"], 1);
+}
+
+#[tokio::test]
+async fn test_10_spa_static_serving() {
+    let (app, _) = test_app();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.contains("text/html"));
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("<html") || html.contains("<!doctype html") || html.contains("<!DOCTYPE html"));
+}
