@@ -56,6 +56,7 @@ function AppContent() {
   // Modals state
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [importTargetInvoiceId, setImportTargetInvoiceId] = useState(null);
   const [editingTransaction, setEditingTransaction] = useState(null);
 
   // Recurring Modal state
@@ -352,7 +353,10 @@ function AppContent() {
         setSelectedMonth={setSelectedMonth}
         onOpenNewTransaction={handleOpenNew}
         onOpenNewRecurrence={() => handleOpenNewRecurrence(null)}
-        onOpenImport={() => setIsImportModalOpen(true)}
+        onOpenImport={() => {
+          setImportTargetInvoiceId(null);
+          setIsImportModalOpen(true);
+        }}
         uncategorizedCount={dashboardData?.uncategorized_count || 0}
         pendingRecurrencesCount={pendingRecurrencesCount}
       />
@@ -402,7 +406,14 @@ function AppContent() {
                   onDeleteTransaction={handleDeleteTransaction}
                   onClearAllTransactions={handleClearAllTransactions}
                   onOpenNewTransaction={handleOpenNew}
-                  onOpenImport={() => setIsImportModalOpen(true)}
+                  onOpenImport={() => {
+                    setImportTargetInvoiceId(null);
+                    setIsImportModalOpen(true);
+                  }}
+                  onOpenImportForInvoice={(invoiceId) => {
+                    setImportTargetInvoiceId(invoiceId);
+                    setIsImportModalOpen(true);
+                  }}
                   onConvertToRecurring={handleConvertTxToRecurring}
                   onRefreshData={() => Promise.all([loadDashboardData(), loadTransactions()])}
                 />
@@ -471,12 +482,16 @@ function AppContent() {
         initialPrefill={recurringPrefill}
       />
 
-      {/* Modal for Importing Bank Statements (OFX / CSV) */}
+      {/* Modal for Importing Bank Statements & Credit Card Invoices (OFX / CSV / XLSX) */}
       <ImportStatementModal
         isOpen={isImportModalOpen}
-        onClose={() => setIsImportModalOpen(false)}
+        onClose={() => {
+          setIsImportModalOpen(false);
+          setImportTargetInvoiceId(null);
+        }}
         categories={categories}
         onSuccess={handleImportSuccess}
+        initialInvoiceId={importTargetInvoiceId}
       />
     </div>
   );

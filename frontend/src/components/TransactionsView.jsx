@@ -6,6 +6,7 @@ import {
   Plus,
   X,
   UploadCloud,
+  FileSpreadsheet,
   Repeat,
   CheckSquare,
   Square,
@@ -25,6 +26,7 @@ export default function TransactionsView({
   onClearAllTransactions,
   onOpenNewTransaction,
   onOpenImport,
+  onOpenImportForInvoice,
   onConvertToRecurring,
   onRefreshData,
 }) {
@@ -496,6 +498,19 @@ export default function TransactionsView({
                       {/* Actions */}
                       <td className="py-2.5 px-4 whitespace-nowrap text-right">
                         <div className="inline-flex items-center gap-1">
+                          {onOpenImportForInvoice &&
+                            tx.category?.is_invoice &&
+                            tx.type === 'EXPENSE' && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenImportForInvoice(tx.id)}
+                                title="Extrair fatura (.xlsx) e descontar deste lançamento"
+                                className="p-1.5 rounded-[4px] text-ink-secondary hover:text-ink hover:bg-subtle transition-colors"
+                              >
+                                <FileSpreadsheet className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+
                           {onConvertToRecurring && !tx.recurring_id && (
                             <button
                               type="button"
@@ -555,7 +570,7 @@ export default function TransactionsView({
                       <p className="text-xs text-ink-muted max-w-sm">
                         {hasActiveFilters
                           ? 'Limpe ou ajuste os parâmetros de busca acima para visualizar outros lançamentos.'
-                          : 'Importe seu extrato bancário (.OFX ou .CSV) ou registre um lançamento manual.'}
+                          : 'Importe seu extrato bancário (.OFX, .CSV) ou fatura do cartão (.XLSX), ou registre um lançamento manual.'}
                       </p>
                     </div>
                   </td>

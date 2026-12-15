@@ -385,6 +385,14 @@ pub struct SimilarTransactionItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvoiceMetadata {
+    pub period_label: Option<String>,
+    pub total_amount: Option<f64>,
+    pub due_date: Option<String>,
+    pub due_month: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedStatementTransaction {
     pub id: String,
     pub external_id: Option<String>,
@@ -396,6 +404,7 @@ pub struct ParsedStatementTransaction {
     pub tx_type: String,
     pub sub_type: String,
     pub payment_method: String,
+    pub notes: Option<String>,
     pub category_id: Option<i64>,
     pub category_name: String,
     pub category_color: String,
@@ -842,4 +851,6 @@ pub struct ConfirmImportReq {
     pub transactions: Vec<ConfirmImportItemReq>,
     #[serde(default = "default_true", deserialize_with = "de_flex_bool")]
     pub learn_rules_from_manual: bool,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub deduct_from_invoice_id: Option<i64>,
 }

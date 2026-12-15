@@ -15,21 +15,45 @@ from .categorizer import (
     KEYWORD_MAPPINGS,
 )
 from .recurrences import get_month_occurrences, match_statement_tx_to_recurring
+from .xlsx_parser import is_xlsx_bytes, parse_xlsx_content
 
 
 def parse_brazilian_number(value_str: str) -> float:
-    """Parses numbers in both formats: '1.234,56' or '1234.56' or with R$."""
+    """Parses numbers in '1.234,56', '1,234.56', '1234.56', with R$, or accounting '(32.99)'."""
     if not value_str:
         return 0.0
-    cleaned = str(value_str).strip().replace("R$", "").replace(" ", "").replace("Â", "")
+    cleaned = (
+        str(value_str)
+        .strip()
+        .replace("R$", "")
+        .replace("\u00a0", "")
+        .replace(" ", "")
+        .replace("Â", "")
+    )
+
+    is_negative = False
+    if cleaned.startswith("(") and cleaned.endswith(")") and len(cleaned) >= 2:
+        is_negative = True
+        cleaned = cleaned[1:-1]
+    if cleaned.startswith("-"):
+        is_negative = True
+        cleaned = cleaned[1:]
+    elif cleaned.startswith("+"):
+        cleaned = cleaned[1:]
 
     if "," in cleaned and "." in cleaned:
-        cleaned = cleaned.replace(".", "").replace(",", ".")
+        if cleaned.rfind(".") > cleaned.rfind(","):
+            # US / Itaú XLSX format: 1,558.00
+            cleaned = cleaned.replace(",", "")
+        else:
+            # Brazilian format: 1.558,00
+            cleaned = cleaned.replace(".", "").replace(",", ".")
     elif "," in cleaned:
         cleaned = cleaned.replace(",", ".")
 
     try:
-        return float(cleaned)
+        val = float(cleaned)
+        return -abs(val) if is_negative else val
     except ValueError:
         return 0.0
 
@@ -288,24 +312,38 @@ def is_duplicate_transaction(
     return False
 
 
-def process_statement_file(file_bytes: bytes, filename: str, db: Session) -> List[Dict[str, Any]]:
+def process_statement_file(
+    file_bytes: bytes,
+    filename: str,
+    db: Session,
+    return_metadata: bool = False,
+):
     """
-    Decodes statement file, parses OFX/CSV, runs the 4-tier CategorizationEngine,
+    Decodes statement file, parses OFX/CSV/XLSX, runs the 4-tier CategorizationEngine,
     reconciles with expected RecurringItems, flags duplicates accurately, and clusters similar items.
     """
-    content = ""
-    for enc in ["utf-8-sig", "utf-8", "latin-1", "iso-8859-1", "cp1252"]:
-        try:
-            content = file_bytes.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
+    is_xlsx = filename.lower().endswith(".xlsx") or is_xlsx_bytes(file_bytes)
+    is_credit_card_invoice = False
+    invoice_metadata = None
 
-    if not content:
-        raise ValueError("Não foi possível decodificar o arquivo. Formato de texto inválido.")
+    if is_xlsx:
+        raw_txs, is_credit_card_invoice, invoice_metadata = parse_xlsx_content(
+            file_bytes, parse_brazilian_number, parse_date_str
+        )
+    else:
+        content = ""
+        for enc in ["utf-8-sig", "utf-8", "latin-1", "iso-8859-1", "cp1252"]:
+            try:
+                content = file_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
 
-    is_ofx = "<OFX>" in content.upper() or filename.lower().endswith(".ofx")
-    raw_txs = parse_ofx_content(content) if is_ofx else parse_csv_content(content)
+        if not content:
+            raise ValueError("Não foi possível decodificar o arquivo. Formato de texto inválido.")
+
+        is_ofx = "<OFX>" in content.upper() or filename.lower().endswith(".ofx")
+        raw_txs = parse_ofx_content(content) if is_ofx else parse_csv_content(content)
 
     if not raw_txs:
         raise ValueError("Nenhuma transação válida encontrada no arquivo. Verifique o formato.")
@@ -371,6 +409,7 @@ def process_statement_file(file_bytes: bytes, filename: str, db: Session) -> Lis
             "type": item["type"],
             "sub_type": matched_rec["sub_type"] if matched_rec else ("SALARY" if "salario" in norm_desc else "REGULAR"),
             "payment_method": item["payment_method"],
+            "notes": item.get("notes"),
             "category_id": pred["category_id"],
             "category_name": pred["category_name"],
             "category_color": pred["category_color"],
@@ -383,10 +422,16 @@ def process_statement_file(file_bytes: bytes, filename: str, db: Session) -> Lis
             "recurring_period": matched_rec["period"] if matched_rec else None,
             "recurring_title": matched_rec["title"] if matched_rec else None,
             "is_duplicate": is_dup,
-            "selected": not is_dup,
+            "selected": (not is_dup) and (not is_credit_card_invoice or item["type"] == "EXPENSE"),
         })
 
     # 4. Group similar items within the batch
     assign_similarity_clusters(processed)
 
+    if return_metadata:
+        return {
+            "transactions": processed,
+            "is_credit_card_invoice": is_credit_card_invoice,
+            "invoice_metadata": invoice_metadata,
+        }
     return processed

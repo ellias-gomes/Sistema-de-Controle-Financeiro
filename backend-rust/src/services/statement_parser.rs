@@ -8,13 +8,15 @@ use rusqlite::Connection;
 use crate::db::{load_category_map, map_recurring_item, map_transaction, REC_COLS, TX_COLS};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    ParsedStatementTransaction, RecurringItemOut, RecurringOccurrenceOut, Transaction,
+    InvoiceMetadata, ParsedStatementTransaction, RecurringItemOut, RecurringOccurrenceOut,
+    Transaction,
 };
 use crate::services::categorizer::{
     assign_similarity_clusters, clean_bank_description, compute_similarity, normalize_text,
     CategorizationEngine,
 };
 use crate::services::recurrences::{get_month_occurrences, match_statement_tx_to_recurring};
+use crate::services::xlsx_parser::{is_xlsx_bytes, parse_xlsx_content};
 use crate::utils::round2;
 
 static DATE_YYYYMMDD_RE: LazyLock<Regex> =
@@ -34,9 +36,17 @@ pub struct RawStatementTx {
     pub amount: f64,
     pub tx_type: String,
     pub payment_method: String,
+    pub notes: Option<String>,
 }
 
-/// Parses numbers in `'1.234,56'`, `'1234.56'`, or with `'R$'`.
+#[derive(Debug, Clone)]
+pub struct ProcessedStatementResult {
+    pub transactions: Vec<ParsedStatementTransaction>,
+    pub is_credit_card_invoice: bool,
+    pub invoice_metadata: Option<InvoiceMetadata>,
+}
+
+/// Parses numbers in `'1.234,56'`, `'1,234.56'`, `'1234.56'`, with `'R$'`, or accounting `'(32.99)'`.
 pub fn parse_brazilian_number(value_str: &str) -> f64 {
     if value_str.is_empty() {
         return 0.0;
@@ -44,16 +54,40 @@ pub fn parse_brazilian_number(value_str: &str) -> f64 {
     let mut cleaned = value_str
         .trim()
         .replace("R$", "")
+        .replace('\u{00a0}', "")
         .replace(' ', "")
         .replace('Â', "");
 
-    if cleaned.contains(',') && cleaned.contains('.') {
-        cleaned = cleaned.replace('.', "").replace(',', ".");
+    let mut is_negative = false;
+    if cleaned.starts_with('(') && cleaned.ends_with(')') && cleaned.len() >= 2 {
+        is_negative = true;
+        cleaned = cleaned[1..cleaned.len() - 1].to_string();
+    }
+    if let Some(rest) = cleaned.strip_prefix('-') {
+        is_negative = true;
+        cleaned = rest.to_string();
+    } else if let Some(rest) = cleaned.strip_prefix('+') {
+        cleaned = rest.to_string();
+    }
+
+    if let (Some(last_comma), Some(last_dot)) = (cleaned.rfind(','), cleaned.rfind('.')) {
+        if last_dot > last_comma {
+            // US / Itaú XLSX format: 1,558.00
+            cleaned = cleaned.replace(',', "");
+        } else {
+            // Brazilian format: 1.558,00
+            cleaned = cleaned.replace('.', "").replace(',', ".");
+        }
     } else if cleaned.contains(',') {
         cleaned = cleaned.replace(',', ".");
     }
 
-    cleaned.parse::<f64>().unwrap_or(0.0)
+    let val = cleaned.parse::<f64>().unwrap_or(0.0);
+    if is_negative {
+        -val.abs()
+    } else {
+        val
+    }
 }
 
 /// Parses `YYYYMMDD...`, `DD/MM/YYYY`, `DD-MM-YYYY`, `YYYY/MM/DD`, or `YYYY-MM-DD` to `YYYY-MM-DD`.
@@ -178,6 +212,7 @@ pub fn parse_ofx_content(content: &str) -> Vec<RawStatementTx> {
             amount: round2(amount),
             tx_type: tx_type.to_string(),
             payment_method: payment_method.to_string(),
+            notes: None,
         });
     }
 
@@ -330,6 +365,7 @@ pub fn parse_csv_content(content: &str) -> Vec<RawStatementTx> {
             amount: round2(amount),
             tx_type: tx_type.to_string(),
             payment_method: payment_method.to_string(),
+            notes: None,
         });
     }
 
@@ -392,15 +428,26 @@ pub fn process_statement_file(
     file_bytes: &[u8],
     filename: &str,
     conn: &Connection,
-) -> AppResult<Vec<ParsedStatementTransaction>> {
-    let content = decode_statement_bytes(file_bytes)?;
+) -> AppResult<ProcessedStatementResult> {
+    let lower_name = filename.to_ascii_lowercase();
+    let is_xlsx = lower_name.ends_with(".xlsx") || is_xlsx_bytes(file_bytes);
 
-    let is_ofx = content.to_ascii_uppercase().contains("<OFX>")
-        || filename.to_ascii_lowercase().ends_with(".ofx");
-    let raw_txs = if is_ofx {
-        parse_ofx_content(&content)
+    let (raw_txs, is_credit_card_invoice, invoice_metadata) = if is_xlsx {
+        let parsed = parse_xlsx_content(file_bytes)?;
+        (
+            parsed.transactions,
+            parsed.is_credit_card_invoice,
+            parsed.invoice_metadata,
+        )
     } else {
-        parse_csv_content(&content)
+        let content = decode_statement_bytes(file_bytes)?;
+        let is_ofx = content.to_ascii_uppercase().contains("<OFX>") || lower_name.ends_with(".ofx");
+        let txs = if is_ofx {
+            parse_ofx_content(&content)
+        } else {
+            parse_csv_content(&content)
+        };
+        (txs, false, None)
     };
 
     if raw_txs.is_empty() {
@@ -508,6 +555,7 @@ pub fn process_statement_file(
             tx_type: item.tx_type.clone(),
             sub_type,
             payment_method: item.payment_method.clone(),
+            notes: item.notes.clone(),
             category_id: pred.category_id,
             category_name: pred.category_name,
             category_color: pred.category_color,
@@ -520,12 +568,16 @@ pub fn process_statement_file(
             recurring_period: matched_rec.as_ref().map(|r| r.period.clone()),
             recurring_title: matched_rec.as_ref().map(|r| r.title.clone()),
             is_duplicate: is_dup,
-            selected: !is_dup,
+            selected: !is_dup && (!is_credit_card_invoice || item.tx_type == "EXPENSE"),
             similarity_group: String::new(),
             similar_peers_count: 0,
         });
     }
 
     assign_similarity_clusters(&mut processed, 0.74);
-    Ok(processed)
+    Ok(ProcessedStatementResult {
+        transactions: processed,
+        is_credit_card_invoice,
+        invoice_metadata,
+    })
 }

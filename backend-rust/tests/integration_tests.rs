@@ -1100,3 +1100,245 @@ async fn test_10_spa_static_serving() {
     let html = String::from_utf8_lossy(&body);
     assert!(html.contains("<html") || html.contains("<!doctype html") || html.contains("<!DOCTYPE html"));
 }
+
+/// Builds a minimal valid uncompressed (STORE) ZIP archive in memory for XLSX testing.
+fn build_minimal_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central_dir = Vec::new();
+
+    for (name, data) in files {
+        let name_bytes = name.as_bytes();
+        let offset = out.len() as u32;
+        let len = data.len() as u32;
+
+        // Local file header
+        out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method = STORE
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unchecked by reader)
+        out.extend_from_slice(&len.to_le_bytes()); // compressed size
+        out.extend_from_slice(&len.to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header
+        central_dir.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // method = STORE
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central_dir.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        central_dir.extend_from_slice(&len.to_le_bytes());
+        central_dir.extend_from_slice(&len.to_le_bytes());
+        central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central_dir.extend_from_slice(&offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central_dir.len() as u32;
+    out.extend_from_slice(&central_dir);
+
+    // End of central directory
+    out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk num
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+    out
+}
+
+#[tokio::test]
+async fn test_11_itau_xlsx_invoice_parse_and_batch_deduction() {
+    let (app, _) = test_app();
+    let saude_id = get_cat_id(&app, "Saúde & Farmácia").await;
+
+    // 1. Create an invoice category & a R$ 1,558.00 invoice payment transaction
+    let (st, inv_cat) = send_json(
+        &app,
+        Method::POST,
+        "/api/categories/",
+        Some(json!({
+            "name": "Fatura Itaú",
+            "type": "EXPENSE",
+            "color": "#EA580C",
+            "icon": "CreditCard",
+            "is_essential": false,
+            "is_invoice": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv_cat_id = inv_cat["id"].as_i64().unwrap();
+
+    let (st, inv_tx) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Pagamento Fatura Itaú Dez/2026",
+            "amount": 1558.0,
+            "date": "2026-12-16",
+            "type": "EXPENSE",
+            "category_id": inv_cat_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inv_tx_id = inv_tx["id"].as_i64().unwrap();
+
+    // 2. Build a synthetic Itaú XLSX matching the real Itaú format
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="4"><c r="F4" t="inlineStr"><is><t>Importante: Este arquivo é editável...</t></is></c></row>
+    <row r="10"><c r="B10" t="inlineStr"><is><t>Demonstrativo de Lançamentos</t></is></c></row>
+    <row r="11"><c r="B11" t="inlineStr"><is><t>Fatura fechada - Dezembro/2026</t></is></c></row>
+    <row r="12">
+      <c r="F12" t="inlineStr"><is><t>Valor total</t></is></c>
+      <c r="I12" t="inlineStr"><is><t>Vencimento</t></is></c>
+    </row>
+    <row r="13">
+      <c r="F13" t="inlineStr"><is><t>R$ 1,558.00</t></is></c>
+      <c r="I13" t="inlineStr"><is><t>16/12/2026</t></is></c>
+    </row>
+    <row r="16"><c r="B16" t="inlineStr"><is><t>Lançamentos</t></is></c></row>
+    <row r="17">
+      <c r="B17" t="inlineStr"><is><t>Data</t></is></c>
+      <c r="C17" t="inlineStr"><is><t>Lançamento</t></is></c>
+      <c r="D17" t="inlineStr"><is><t>Parcelamento</t></is></c>
+      <c r="E17" t="inlineStr"><is><t>Valor</t></is></c>
+      <c r="F17" t="inlineStr"><is><t>Titularidade</t></is></c>
+      <c r="G17" t="inlineStr"><is><t>Nome</t></is></c>
+      <c r="H17" t="inlineStr"><is><t>Tipo do cartão</t></is></c>
+      <c r="I17" t="inlineStr"><is><t>Número final</t></is></c>
+    </row>
+    <row r="18">
+      <c r="C18" t="inlineStr"><is><t>Valor da fatura anterior</t></is></c>
+      <c r="E18" t="inlineStr"><is><t>R$ 1,621.64</t></is></c>
+    </row>
+    <row r="19">
+      <c r="B19" t="inlineStr"><is><t>07/12/2026</t></is></c>
+      <c r="C19" t="inlineStr"><is><t>LOJAS AMERICANAS 157RIO DE JANEIRBRA</t></is></c>
+      <c r="E19" t="inlineStr"><is><t>R$ 32.99</t></is></c>
+      <c r="F19" t="inlineStr"><is><t>Titular</t></is></c>
+      <c r="H19" t="inlineStr"><is><t>Cartão físico</t></is></c>
+      <c r="I19" t="inlineStr"><is><t>****1234</t></is></c>
+    </row>
+    <row r="20">
+      <c r="B20" t="inlineStr"><is><t>08/12/2026</t></is></c>
+      <c r="C20" t="inlineStr"><is><t>DROGASIL</t></is></c>
+      <c r="D20" t="inlineStr"><is><t>02/03</t></is></c>
+      <c r="E20"><v>125.01</v></c>
+      <c r="F20" t="inlineStr"><is><t>Titular</t></is></c>
+      <c r="H20" t="inlineStr"><is><t>Cartão virtual</t></is></c>
+      <c r="I20" t="inlineStr"><is><t>****5678</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+    let xlsx_bytes = build_minimal_zip(&[("xl/worksheets/sheet1.xml", sheet_xml.as_bytes())]);
+
+    let boundary = "----FinFlowXlsxBoundary";
+    let mut multipart_body = Vec::new();
+    multipart_body.extend_from_slice(
+        format!(
+            "--{b}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"fatura_itau.xlsx\"\r\n\
+             Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n",
+            b = boundary
+        )
+        .as_bytes(),
+    );
+    multipart_body.extend_from_slice(&xlsx_bytes);
+    multipart_body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+
+    let mp_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/import/parse")
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={}", boundary),
+        )
+        .body(Body::from(multipart_body))
+        .unwrap();
+    let mp_resp = app.clone().oneshot(mp_req).await.unwrap();
+    assert_eq!(mp_resp.status(), StatusCode::OK);
+    let mp_bytes = mp_resp.into_body().collect().await.unwrap().to_bytes();
+    let mp_json: Value = serde_json::from_slice(&mp_bytes).unwrap();
+
+    assert_eq!(mp_json["is_credit_card_invoice"], true);
+    assert_eq!(mp_json["invoice_metadata"]["period_label"], "Fatura fechada - Dezembro/2026");
+    assert_eq!(mp_json["invoice_metadata"]["total_amount"], 1558.0);
+    assert_eq!(mp_json["invoice_metadata"]["due_date"], "2026-12-16");
+    assert_eq!(mp_json["invoice_metadata"]["due_month"], "2026-12");
+
+    let txs = mp_json["transactions"].as_array().unwrap();
+    assert_eq!(txs.len(), 2);
+    assert_eq!(txs[0]["date"], "2026-12-07");
+    assert_eq!(txs[0]["amount"], 32.99);
+    assert_eq!(txs[0]["type"], "EXPENSE");
+    assert_eq!(txs[0]["payment_method"], "Cartão de Crédito");
+    assert_eq!(txs[1]["description"], "DROGASIL (02/03)");
+    assert_eq!(txs[1]["amount"], 125.01);
+
+    // 3. Confirm import with deduct_from_invoice_id -> R$ 1558.00 - (32.99 + 125.01) = R$ 1400.00
+    let (st, confirm_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/import/confirm",
+        Some(json!({
+            "transactions": [
+                {
+                    "date": "2026-12-07",
+                    "description": "LOJAS AMERICANAS 157RIO DE JANEIRBRA",
+                    "amount": 32.99,
+                    "type": "EXPENSE",
+                    "payment_method": "Cartão de Crédito"
+                },
+                {
+                    "date": "2026-12-08",
+                    "description": "DROGASIL (02/03)",
+                    "amount": 125.01,
+                    "type": "EXPENSE",
+                    "category_id": saude_id,
+                    "payment_method": "Cartão de Crédito"
+                }
+            ],
+            "learn_rules_from_manual": false,
+            "deduct_from_invoice_id": inv_tx_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(confirm_res["imported_count"], 2);
+    assert_eq!(confirm_res["deducted_amount"], 158.0);
+    assert_eq!(confirm_res["invoice_remaining"], 1400.0);
+    assert_eq!(confirm_res["invoice_removed"], false);
+
+    let (st, updated_inv) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transactions/{}", inv_tx_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated_inv["amount"], 1400.0);
+}

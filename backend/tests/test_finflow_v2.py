@@ -323,6 +323,76 @@ class TestFinFlowV2Backend(unittest.TestCase):
         self.assertIsNone(crud.get_transaction(self.db, invoice_tx.id))
         self.assertEqual(len(crud.get_invoice_candidates(self.db, month="2026-12")), 0)
 
+    def test_07_itau_xlsx_invoice_parse(self):
+        import io
+        import zipfile
+        from app.services.statement_parser import process_statement_file
+
+        sheet_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="10"><c r="B10" t="inlineStr"><is><t>Demonstrativo de Lançamentos</t></is></c></row>
+    <row r="11"><c r="B11" t="inlineStr"><is><t>Fatura fechada - Dezembro/2026</t></is></c></row>
+    <row r="12">
+      <c r="F12" t="inlineStr"><is><t>Valor total</t></is></c>
+      <c r="I12" t="inlineStr"><is><t>Vencimento</t></is></c>
+    </row>
+    <row r="13">
+      <c r="F13" t="inlineStr"><is><t>R$ 1,558.00</t></is></c>
+      <c r="I13" t="inlineStr"><is><t>16/12/2026</t></is></c>
+    </row>
+    <row r="17">
+      <c r="B17" t="inlineStr"><is><t>Data</t></is></c>
+      <c r="C17" t="inlineStr"><is><t>Lançamento</t></is></c>
+      <c r="D17" t="inlineStr"><is><t>Parcelamento</t></is></c>
+      <c r="E17" t="inlineStr"><is><t>Valor</t></is></c>
+      <c r="F17" t="inlineStr"><is><t>Titularidade</t></is></c>
+      <c r="H17" t="inlineStr"><is><t>Tipo do cartão</t></is></c>
+      <c r="I17" t="inlineStr"><is><t>Número final</t></is></c>
+    </row>
+    <row r="18">
+      <c r="C18" t="inlineStr"><is><t>Valor da fatura anterior</t></is></c>
+      <c r="E18" t="inlineStr"><is><t>R$ 1,621.64</t></is></c>
+    </row>
+    <row r="19">
+      <c r="B19" t="inlineStr"><is><t>07/12/2026</t></is></c>
+      <c r="C19" t="inlineStr"><is><t>LOJAS AMERICANAS 157RIO DE JANEIRBRA</t></is></c>
+      <c r="E19" t="inlineStr"><is><t>R$ 32.99</t></is></c>
+      <c r="F19" t="inlineStr"><is><t>Titular</t></is></c>
+      <c r="H19" t="inlineStr"><is><t>Cartão físico</t></is></c>
+      <c r="I19" t="inlineStr"><is><t>****1234</t></is></c>
+    </row>
+    <row r="20">
+      <c r="B20" t="inlineStr"><is><t>08/12/2026</t></is></c>
+      <c r="C20" t="inlineStr"><is><t>DROGASIL</t></is></c>
+      <c r="D20" t="inlineStr"><is><t>02/03</t></is></c>
+      <c r="E20"><v>125.01</v></c>
+    </row>
+  </sheetData>
+</worksheet>"""
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+        parsed = process_statement_file(
+            buf.getvalue(), "fatura_itau.xlsx", self.db, return_metadata=True
+        )
+        self.assertTrue(parsed["is_credit_card_invoice"])
+        self.assertEqual(parsed["invoice_metadata"]["period_label"], "Fatura fechada - Dezembro/2026")
+        self.assertEqual(parsed["invoice_metadata"]["total_amount"], 1558.0)
+        self.assertEqual(parsed["invoice_metadata"]["due_date"], "2026-12-16")
+        self.assertEqual(parsed["invoice_metadata"]["due_month"], "2026-12")
+
+        txs = parsed["transactions"]
+        self.assertEqual(len(txs), 2)
+        self.assertEqual(txs[0]["date"], "2026-12-07")
+        self.assertEqual(txs[0]["amount"], 32.99)
+        self.assertEqual(txs[0]["type"], "EXPENSE")
+        self.assertEqual(txs[0]["payment_method"], "Cartão de Crédito")
+        self.assertEqual(txs[1]["description"], "DROGASIL (02/03)")
+        self.assertEqual(txs[1]["amount"], 125.01)
+
 
 if __name__ == "__main__":
     unittest.main()

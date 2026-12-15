@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   UploadCloud,
   FileSpreadsheet,
@@ -8,12 +8,44 @@ import {
   CheckSquare,
   Square,
   Repeat,
+  CreditCard,
 } from 'lucide-react';
 import { formatCurrency, formatDateBR } from '../utils/formatters';
 import { api } from '../api';
 import { useUIFeedback } from './ToastProvider';
 
-export default function ImportStatementModal({ isOpen, onClose, categories, onSuccess }) {
+function pickBestInvoiceCandidate(candidates, preferredId, invoiceMetadata) {
+  if (!candidates || candidates.length === 0) return '';
+  if (preferredId) {
+    const exact = candidates.find((c) => String(c.id) === String(preferredId));
+    if (exact) return String(exact.id);
+  }
+  const dueMonth = invoiceMetadata?.due_month;
+  const totalAmount = invoiceMetadata?.total_amount;
+
+  let pool = candidates;
+  if (dueMonth) {
+    const sameMonth = candidates.filter((c) => (c.date || '').startsWith(dueMonth));
+    if (sameMonth.length > 0) pool = sameMonth;
+  }
+
+  if (typeof totalAmount === 'number' && totalAmount > 0) {
+    const sorted = [...pool].sort(
+      (a, b) => Math.abs(a.amount - totalAmount) - Math.abs(b.amount - totalAmount)
+    );
+    return String(sorted[0].id);
+  }
+
+  return String(pool[0].id);
+}
+
+export default function ImportStatementModal({
+  isOpen,
+  onClose,
+  categories,
+  onSuccess,
+  initialInvoiceId = null,
+}) {
   const { toast } = useUIFeedback();
   const [file, setFile] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -25,7 +57,37 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
   const [reviewFilter, setReviewFilter] = useState('ALL');
   const [similarPrompt, setSimilarPrompt] = useState(null);
 
+  const [invoiceCandidates, setInvoiceCandidates] = useState([]);
+  const [deductFromInvoice, setDeductFromInvoice] = useState(false);
+  const [selectedInvoiceId, setSelectedInvoiceId] = useState('');
+
   const fileInputRef = useRef(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    api
+      .getInvoiceCandidates()
+      .then((list) => {
+        if (!active) return;
+        const candidates = list || [];
+        setInvoiceCandidates(candidates);
+        if (initialInvoiceId) {
+          const picked = pickBestInvoiceCandidate(candidates, initialInvoiceId, null);
+          setSelectedInvoiceId(picked);
+          setDeductFromInvoice(Boolean(picked));
+        } else {
+          setSelectedInvoiceId('');
+          setDeductFromInvoice(false);
+        }
+      })
+      .catch(() => {
+        if (active) setInvoiceCandidates([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, initialInvoiceId]);
 
   if (!isOpen) return null;
 
@@ -54,8 +116,8 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
 
   const handleFileSelected = async (selectedFile) => {
     const name = selectedFile.name.toLowerCase();
-    if (!name.endsWith('.ofx') && !name.endsWith('.csv')) {
-      setError('Formato não suportado. Envie arquivos no formato .ofx ou .csv.');
+    if (!name.endsWith('.ofx') && !name.endsWith('.csv') && !name.endsWith('.xlsx')) {
+      setError('Formato não suportado. Envie arquivos no formato .ofx, .csv ou .xlsx (fatura Itaú).');
       return;
     }
 
@@ -67,8 +129,22 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
     try {
       const result = await api.parseStatement(selectedFile);
       setParsedData(result);
+
+      if (result.is_credit_card_invoice || initialInvoiceId) {
+        const picked = pickBestInvoiceCandidate(
+          invoiceCandidates,
+          initialInvoiceId,
+          result.invoice_metadata
+        );
+        if (picked) {
+          setSelectedInvoiceId(picked);
+          setDeductFromInvoice(true);
+        } else {
+          setDeductFromInvoice(Boolean(result.is_credit_card_invoice));
+        }
+      }
     } catch (err) {
-      setError(err.message || 'Falha ao processar o extrato. Verifique se o formato é válido.');
+      setError(err.message || 'Falha ao processar o arquivo. Verifique se o formato é válido.');
       setParsedData(null);
     } finally {
       setParsing(false);
@@ -189,6 +265,11 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
       return;
     }
 
+    if (deductFromInvoice && !selectedInvoiceId) {
+      setError('Selecione a fatura do cartão para descontar os lançamentos ou desmarque a opção de desconto.');
+      return;
+    }
+
     setImporting(true);
     setError(null);
 
@@ -200,8 +281,8 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
         type: t.type,
         sub_type: t.sub_type || 'REGULAR',
         category_id: t.category_id || null,
-        payment_method: t.payment_method || 'PIX',
-        notes: `Importado de ${parsedData.filename || 'extrato'}`,
+        payment_method: t.payment_method || (parsedData.is_credit_card_invoice ? 'Cartão de Crédito' : 'PIX'),
+        notes: t.notes || `Importado de ${parsedData.filename || 'extrato'}`,
         external_id: t.external_id || null,
         categorization_source: t.categorization_source || 'IMPORT',
         categorization_confidence: t.categorization_confidence ?? null,
@@ -210,7 +291,8 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
         learn_rule: Boolean(t.learn_rule),
       }));
 
-      const res = await api.confirmImport(payload, learnRules);
+      const targetInvoiceId = deductFromInvoice && selectedInvoiceId ? Number(selectedInvoiceId) : null;
+      const res = await api.confirmImport(payload, learnRules, targetInvoiceId);
       if (onSuccess) {
         await onSuccess(res);
       }
@@ -229,6 +311,10 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
     setError(null);
     setSimilarPrompt(null);
     setReviewFilter('ALL');
+    if (!initialInvoiceId) {
+      setDeductFromInvoice(false);
+      setSelectedInvoiceId('');
+    }
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -314,9 +400,11 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
         {/* Header */}
         <div className="flex items-start justify-between px-6 py-4 border-b border-line">
           <div>
-            <span className="ledger-label block">CONCILIAÇÃO BANCÁRIA · OFX / CSV</span>
+            <span className="ledger-label block">
+              CONCILIAÇÃO BANCÁRIA · OFX / CSV / XLSX (FATURA)
+            </span>
             <h2 className="font-serif text-xl font-medium text-ink mt-0.5">
-              Importação de Extrato
+              {initialInvoiceId ? 'Extrair Fatura do Cartão (.XLSX)' : 'Importação de Extrato e Fatura'}
             </h2>
           </div>
           <button
@@ -353,7 +441,7 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".ofx,.csv"
+                accept=".ofx,.csv,.xlsx"
                 onChange={handleFileChange}
                 className="hidden"
               />
@@ -366,19 +454,22 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
               </div>
               <h3 className="font-serif text-xl font-medium text-ink mb-1.5">
                 {parsing
-                  ? 'Processando extrato e conciliando histórico...'
-                  : 'Arraste seu extrato bancário (.OFX ou .CSV) ou clique para selecionar'}
+                  ? 'Processando arquivo e conciliando histórico...'
+                  : 'Arraste seu extrato (.OFX / .CSV) ou fatura do cartão (.XLSX) ou clique para selecionar'}
               </h3>
               <p className="font-mono text-[11px] uppercase tracking-wider text-ink-muted mb-5">
-                NUBANK · INTER · ITAÚ · BRADESCO · SANTANDER · BB · C6 · XP
+                ITAÚ (FATURA XLSX) · NUBANK · INTER · BRADESCO · SANTANDER · BB · C6 · XP
               </p>
 
               <div className="flex flex-wrap items-center justify-center gap-2 font-mono text-[10px] uppercase tracking-wider text-ink-secondary">
                 <span className="px-2.5 py-1 rounded-[4px] border border-line bg-surface">
-                  Matching por Histórico
+                  Extração de Fatura Itaú (.XLSX)
                 </span>
                 <span className="px-2.5 py-1 rounded-[4px] border border-line bg-surface">
-                  Conciliação de Fixos
+                  Desconto Automático na Fatura
+                </span>
+                <span className="px-2.5 py-1 rounded-[4px] border border-line bg-surface">
+                  Matching por Histórico
                 </span>
                 <span className="px-2.5 py-1 rounded-[4px] border border-line bg-surface">
                   Detecção de Duplicidade
@@ -435,6 +526,114 @@ export default function ImportStatementModal({ isOpen, onClose, categories, onSu
                   </span>
                 </div>
               </div>
+
+              {/* Credit Card Invoice Metadata & Deduction Control */}
+              {(parsedData.is_credit_card_invoice || invoiceCandidates.length > 0) && (
+                <div className="p-3.5 rounded-[6px] bg-subtle/70 border border-line-strong space-y-2.5">
+                  {parsedData.invoice_metadata && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-line text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="stamp border-ink/30 bg-surface text-ink">
+                          <CreditCard className="w-2.5 h-2.5" /> FATURA DETECTADA
+                        </span>
+                        {parsedData.invoice_metadata.period_label && (
+                          <span className="font-medium text-ink">
+                            {parsedData.invoice_metadata.period_label}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-ink-secondary tabular-nums">
+                        {parsedData.invoice_metadata.due_date && (
+                          <span>Venc.: {formatDateBR(parsedData.invoice_metadata.due_date)}</span>
+                        )}
+                        {parsedData.invoice_metadata.total_amount != null && (
+                          <span className="font-semibold text-ink">
+                            Total Fatura: {formatCurrency(parsedData.invoice_metadata.total_amount)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={deductFromInvoice}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setDeductFromInvoice(checked);
+                        if (checked && !selectedInvoiceId && invoiceCandidates.length > 0) {
+                          setSelectedInvoiceId(
+                            pickBestInvoiceCandidate(
+                              invoiceCandidates,
+                              initialInvoiceId,
+                              parsedData.invoice_metadata
+                            )
+                          );
+                        }
+                      }}
+                      className="mt-0.5 rounded accent-[var(--ink-primary)]"
+                    />
+                    <div className="text-xs leading-relaxed">
+                      <span className="font-semibold text-ink inline-flex items-center gap-1.5">
+                        <CreditCard className="w-3.5 h-3.5 text-ink-secondary" />
+                        Descontar lançamentos selecionados do pagamento da fatura
+                      </span>
+                      <span className="block text-[11px] text-ink-muted">
+                        Abate o valor total das saídas selecionadas diretamente do lançamento marcado como Fatura de Cartão, evitando duplicidade no orçamento.
+                      </span>
+                    </div>
+                  </label>
+
+                  {deductFromInvoice && (
+                    invoiceCandidates.length > 0 ? (
+                      <div className="space-y-2 pl-6">
+                        <select
+                          value={selectedInvoiceId}
+                          onChange={(e) => setSelectedInvoiceId(e.target.value)}
+                          className="ledger-input w-full"
+                        >
+                          <option value="">Selecione o lançamento da fatura...</option>
+                          {invoiceCandidates.map((inv) => (
+                            <option key={inv.id} value={inv.id}>
+                              {inv.description} · {formatDateBR(inv.date)} · {formatCurrency(inv.amount)}
+                            </option>
+                          ))}
+                        </select>
+
+                        {(() => {
+                          const targetInv = invoiceCandidates.find(
+                            (i) => String(i.id) === String(selectedInvoiceId)
+                          );
+                          if (!targetInv) return null;
+                          const after = Math.max(
+                            0,
+                            Math.round((targetInv.amount - totalExpenseSelected) * 100) / 100
+                          );
+                          const exceeds = totalExpenseSelected - targetInv.amount > 0.009;
+                          return (
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+                              <span className="text-ink-secondary">
+                                {after <= 0.009
+                                  ? `Fatura "${targetInv.description}" será totalmente abatida e removida.`
+                                  : `Fatura após desconto: ${formatCurrency(targetInv.amount)} → ${formatCurrency(after)}`}
+                              </span>
+                              <span className={exceeds ? 'text-warn font-semibold' : 'text-ledger font-semibold'}>
+                                Abatimento: -{formatCurrency(totalExpenseSelected)}
+                                {exceeds ? ' (excede saldo da fatura)' : ''}
+                              </span>
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    ) : (
+                      <p className="pl-6 text-[11px] text-warn leading-relaxed">
+                        Nenhuma fatura encontrada no livro-razão. Sinalize uma categoria como &quot;Fatura de Cartão&quot; em Categorias &amp; Regras e vincule o lançamento de pagamento da fatura a ela.
+                      </p>
+                    )
+                  )}
+                </div>
+              )}
 
               {/* Contextual Batch Similarity Banner */}
               {similarPrompt && (

@@ -57,14 +57,16 @@ async fn parse_statement(
     }
 
     let fname_clone = filename.clone();
-    let transactions = state
+    let parsed = state
         .run_db(move |conn| process_statement_file(&bytes, &fname_clone, conn))
         .await?;
 
     Ok(Json(json!({
         "filename": filename,
-        "total_found": transactions.len(),
-        "transactions": transactions
+        "total_found": parsed.transactions.len(),
+        "is_credit_card_invoice": parsed.is_credit_card_invoice,
+        "invoice_metadata": parsed.invoice_metadata,
+        "transactions": parsed.transactions
     })))
 }
 
@@ -80,14 +82,34 @@ async fn confirm_import(
     }
 
     let learn_rules_from_manual = payload.learn_rules_from_manual;
+    let deduct_from_invoice_id = payload.deduct_from_invoice_id;
     let items = payload.transactions;
 
-    let (created_count, reconciled_count, learned_rules_count) = state
+    let (created_count, reconciled_count, learned_rules_count, deducted_amount, invoice_remaining, invoice_removed) = state
         .run_db(move |conn| {
             let db_tx = conn.unchecked_transaction()?;
+
+            let invoice_current_amount: Option<f64> = if let Some(deduct_id) = deduct_from_invoice_id {
+                let mut stmt = db_tx.prepare(
+                    "SELECT amount FROM transactions WHERE id = ?1 AND type = 'EXPENSE' LIMIT 1",
+                )?;
+                let mut rows = stmt.query_map(params![deduct_id], |r| r.get(0))?;
+                match rows.next() {
+                    Some(r) => Some(r?),
+                    None => {
+                        return Err(AppError::bad_request(
+                            "Fatura selecionada para abatimento não encontrada.",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+
             let mut created = 0usize;
             let mut reconciled = 0usize;
             let mut learned = 0usize;
+            let mut total_expense_imported = 0.0f64;
             let now = utc_now_db();
 
             let mut rules_to_learn: Vec<(String, String, i64)> = Vec::new();
@@ -155,6 +177,9 @@ async fn confirm_import(
                     ])?;
 
                     created += 1;
+                    if tx_type == "EXPENSE" && amount > 0.0 {
+                        total_expense_imported = round2(total_expense_imported + amount);
+                    }
                     if item.recurring_id.is_some() {
                         reconciled += 1;
                     }
@@ -169,6 +194,29 @@ async fn confirm_import(
                 }
             }
 
+            let mut deducted = 0.0f64;
+            let mut inv_remaining: Option<f64> = None;
+            let mut inv_removed = false;
+
+            if let (Some(deduct_id), Some(current_inv_amt)) =
+                (deduct_from_invoice_id, invoice_current_amount)
+                && total_expense_imported > 0.0
+            {
+                deducted = total_expense_imported;
+                let remaining = round2(current_inv_amt - total_expense_imported);
+                if remaining <= 0.009 {
+                    db_tx.execute("DELETE FROM transactions WHERE id = ?1", params![deduct_id])?;
+                    inv_remaining = Some(0.0);
+                    inv_removed = true;
+                } else {
+                    db_tx.execute(
+                        "UPDATE transactions SET amount = ?1 WHERE id = ?2",
+                        params![remaining, deduct_id],
+                    )?;
+                    inv_remaining = Some(remaining);
+                }
+            }
+
             for (desc, tx_type, cid) in rules_to_learn {
                 if learn_or_update_rule(&db_tx, &desc, &tx_type, cid, None, "CONTAINS")?.is_some() {
                     learned += 1;
@@ -176,15 +224,41 @@ async fn confirm_import(
             }
 
             db_tx.commit()?;
-            Ok((created, reconciled, learned))
+            Ok((
+                created,
+                reconciled,
+                learned,
+                deducted,
+                inv_remaining,
+                inv_removed,
+            ))
         })
         .await?;
+
+    let message = if deducted_amount > 0.0 {
+        if invoice_removed {
+            format!(
+                "{} transações importadas e fatura totalmente abatida (R$ {:.2})!",
+                created_count, deducted_amount
+            )
+        } else {
+            format!(
+                "{} transações importadas com abatimento de R$ {:.2} na fatura!",
+                created_count, deducted_amount
+            )
+        }
+    } else {
+        format!("{} transações importadas com sucesso!", created_count)
+    };
 
     Ok(Json(json!({
         "status": "success",
         "imported_count": created_count,
         "reconciled_count": reconciled_count,
         "learned_rules_count": learned_rules_count,
-        "message": format!("{} transações importadas com sucesso!", created_count)
+        "deducted_amount": deducted_amount,
+        "invoice_remaining": invoice_remaining,
+        "invoice_removed": invoice_removed,
+        "message": message
     })))
 }

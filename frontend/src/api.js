@@ -275,7 +275,7 @@ export const api = {
     return request(`/projections/emergency-fund${qs ? '?' + qs : ''}`);
   },
 
-  // Bank Statement Import (OFX & CSV)
+  // Bank Statement & Credit Card Invoice Import (OFX, CSV & XLSX)
   parseStatement: async (file) => {
     const formData = new FormData();
     formData.append('file', file);
@@ -291,12 +291,13 @@ export const api = {
     return await response.json();
   },
 
-  confirmImport: (transactions, learnRulesFromManual = true) => {
+  confirmImport: (transactions, learnRulesFromManual = true, deductFromInvoiceId = null) => {
     return request('/import/confirm', {
       method: 'POST',
       body: JSON.stringify({
         transactions,
         learn_rules_from_manual: learnRulesFromManual,
+        deduct_from_invoice_id: deductFromInvoiceId ? Number(deductFromInvoiceId) : null,
       }),
     });
   },
