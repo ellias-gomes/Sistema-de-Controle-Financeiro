@@ -376,6 +376,14 @@ export default function InvestmentsView() {
                               {it.ticker}
                             </span>
                           )}
+                          {it.is_emergency_fund && (
+                            <span
+                              className="stamp border-ledger/40 bg-ledger-soft text-ledger flex-shrink-0"
+                              title="Incluído na Reserva de Liquidez"
+                            >
+                              RESERVA
+                            </span>
+                          )}
                         </div>
                         {(it.indexer || it.maturity_date || it.notes) && (
                           <div className="text-[11px] text-ink-muted truncate mt-0.5">

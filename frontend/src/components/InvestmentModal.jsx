@@ -45,6 +45,7 @@ export default function InvestmentModal({
     current_value: '',
     indexer: '',
     maturity_date: '',
+    is_emergency_fund: false,
     notes: '',
   });
 
@@ -67,6 +68,7 @@ export default function InvestmentModal({
         current_value: editingItem.current_value !== null && editingItem.current_value !== undefined ? String(editingItem.current_value) : '',
         indexer: editingItem.indexer || '',
         maturity_date: editingItem.maturity_date || '',
+        is_emergency_fund: Boolean(editingItem.is_emergency_fund),
         notes: editingItem.notes || '',
       });
     } else {
@@ -83,6 +85,7 @@ export default function InvestmentModal({
         current_value: '',
         indexer: '',
         maturity_date: '',
+        is_emergency_fund: false,
         notes: '',
       });
     }
@@ -135,6 +138,7 @@ export default function InvestmentModal({
           : null,
       indexer: formData.indexer.trim() || null,
       maturity_date: formData.maturity_date || null,
+      is_emergency_fund: formData.operation_type === 'BUY' ? Boolean(formData.is_emergency_fund) : false,
       notes: formData.notes.trim() || null,
     };
 
@@ -376,6 +380,26 @@ export default function InvestmentModal({
               />
             </div>
           </div>
+
+          {/* Emergency Fund Toggle */}
+          {formData.operation_type === 'BUY' && (
+            <label className="flex items-start gap-2.5 p-3 rounded-[5px] bg-subtle/60 border border-line cursor-pointer">
+              <input
+                type="checkbox"
+                checked={formData.is_emergency_fund}
+                onChange={(e) =>
+                  setFormData((prev) => ({ ...prev, is_emergency_fund: e.target.checked }))
+                }
+                className="mt-0.5 rounded accent-[var(--ink-primary)]"
+              />
+              <span className="text-xs text-ink-secondary leading-relaxed">
+                <strong className="text-ink font-semibold block">
+                  Incluir na Reserva de Liquidez
+                </strong>
+                Soma este investimento automaticamente no cálculo de autonomia em meses para cobrir custos essenciais.
+              </span>
+            </label>
+          )}
 
           {/* Notes */}
           <div>

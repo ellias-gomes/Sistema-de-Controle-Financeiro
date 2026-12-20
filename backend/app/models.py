@@ -136,6 +136,7 @@ class Investment(Base):
     current_value = Column(Float, nullable=True)
     indexer = Column(String(60), nullable=True)
     maturity_date = Column(String(10), nullable=True)
+    is_emergency_fund = Column(Boolean, default=False)
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

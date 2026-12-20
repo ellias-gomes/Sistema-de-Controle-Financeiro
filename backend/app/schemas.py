@@ -130,6 +130,7 @@ def serialize_orm(obj: Any) -> Any:
             "current_value": float(obj.current_value) if obj.current_value is not None else None,
             "indexer": obj.indexer,
             "maturity_date": obj.maturity_date,
+            "is_emergency_fund": bool(getattr(obj, "is_emergency_fund", False)),
             "notes": obj.notes,
             "created_at": _to_iso(obj.created_at),
             "updated_at": _to_iso(obj.updated_at),
@@ -773,3 +774,7 @@ class EmergencyFundOverview(SchemaMixin):
     annual_inflation_rate: float
     targets: List[EmergencyFundTarget]
     recurring_essential_monthly: float = 0.0
+    cash_balance: float = 0.0
+    emergency_investments_total: float = 0.0
+    emergency_investments_count: int = 0
+    reserve_source: str = "cash"  # 'investments' | 'cash' | 'custom'

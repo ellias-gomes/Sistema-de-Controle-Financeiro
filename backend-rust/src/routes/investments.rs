@@ -407,8 +407,8 @@ async fn create_investment(
                 "INSERT INTO investments
                  (name, ticker, asset_class, institution, operation_type, date,
                   quantity, unit_price, amount, current_value, indexer, maturity_date,
-                  notes, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                  is_emergency_fund, notes, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
                 params![
                     name,
                     ticker,
@@ -422,6 +422,7 @@ async fn create_investment(
                     current_value,
                     indexer,
                     maturity_date,
+                    payload.is_emergency_fund,
                     notes,
                     now
                 ],
@@ -553,6 +554,10 @@ async fn update_investment(
                     md
                 }
             };
+            let final_is_emergency_fund = match payload.is_emergency_fund {
+                Patch::Value(b) => b,
+                _ => existing.is_emergency_fund,
+            };
             let final_notes = match payload.notes {
                 Patch::Missing => existing.notes,
                 Patch::Null => None,
@@ -565,8 +570,8 @@ async fn update_investment(
                  SET name = ?1, ticker = ?2, asset_class = ?3, institution = ?4,
                      operation_type = ?5, date = ?6, quantity = ?7, unit_price = ?8,
                      amount = ?9, current_value = ?10, indexer = ?11, maturity_date = ?12,
-                     notes = ?13, updated_at = ?14
-                 WHERE id = ?15",
+                     is_emergency_fund = ?13, notes = ?14, updated_at = ?15
+                 WHERE id = ?16",
                 params![
                     final_name,
                     final_ticker,
@@ -580,6 +585,7 @@ async fn update_investment(
                     final_current_value,
                     final_indexer,
                     final_maturity_date,
+                    final_is_emergency_fund,
                     final_notes,
                     now,
                     inv_id

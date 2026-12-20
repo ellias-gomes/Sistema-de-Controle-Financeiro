@@ -299,6 +299,7 @@ pub fn ensure_schema_migrations(conn: &Connection) -> AppResult<()> {
             current_value FLOAT,
             indexer VARCHAR(60),
             maturity_date VARCHAR(10),
+            is_emergency_fund BOOLEAN DEFAULT 0,
             notes TEXT,
             created_at DATETIME,
             updated_at DATETIME
@@ -308,6 +309,15 @@ pub fn ensure_schema_migrations(conn: &Connection) -> AppResult<()> {
         CREATE INDEX IF NOT EXISTS ix_investments_asset_class ON investments (asset_class);
         ",
     )?;
+
+    // Incremental migration for existing `investments` tables
+    let inv_cols = get_table_columns(conn, "investments")?;
+    if !inv_cols.contains("is_emergency_fund") {
+        conn.execute(
+            "ALTER TABLE investments ADD COLUMN is_emergency_fund BOOLEAN DEFAULT 0",
+            [],
+        )?;
+    }
 
     // Inspect existing columns of `transactions` for incremental migrations on older DBs
     let tx_cols = get_table_columns(conn, "transactions")?;
@@ -670,7 +680,7 @@ pub fn map_budget(row: &Row<'_>) -> rusqlite::Result<CategoryBudget> {
     })
 }
 
-pub const INVESTMENT_COLS: &str = "id, name, ticker, asset_class, institution, operation_type, date, quantity, unit_price, amount, current_value, indexer, maturity_date, notes, created_at, updated_at";
+pub const INVESTMENT_COLS: &str = "id, name, ticker, asset_class, institution, operation_type, date, quantity, unit_price, amount, current_value, indexer, maturity_date, is_emergency_fund, notes, created_at, updated_at";
 
 pub fn map_investment(row: &Row<'_>) -> rusqlite::Result<Investment> {
     Ok(Investment {
@@ -687,9 +697,10 @@ pub fn map_investment(row: &Row<'_>) -> rusqlite::Result<Investment> {
         current_value: row.get(10)?,
         indexer: row.get(11)?,
         maturity_date: row.get(12)?,
-        notes: row.get(13)?,
-        created_at: to_iso_timestamp(row.get(14)?),
-        updated_at: to_iso_timestamp(row.get(15)?),
+        is_emergency_fund: row.get::<_, Option<bool>>(13)?.unwrap_or(false),
+        notes: row.get(14)?,
+        created_at: to_iso_timestamp(row.get(15)?),
+        updated_at: to_iso_timestamp(row.get(16)?),
     })
 }
 

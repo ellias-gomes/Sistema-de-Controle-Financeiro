@@ -261,6 +261,7 @@ def create_investment():
             current_value=current_value,
             indexer=_clean_opt_str(data.get("indexer"), 60),
             maturity_date=maturity_date,
+            is_emergency_fund=bool(data.get("is_emergency_fund", False)),
             notes=_clean_opt_str(data.get("notes"), 2000),
         )
         db.add(item)
@@ -337,6 +338,9 @@ def update_investment(inv_id: int):
                 if md and not DATE_RE.match(md):
                     raise ValueError("A data de vencimento deve estar no formato YYYY-MM-DD.")
                 item.maturity_date = md
+
+            if "is_emergency_fund" in data:
+                item.is_emergency_fund = bool(data.get("is_emergency_fund"))
 
             if "notes" in data:
                 item.notes = _clean_opt_str(data.get("notes"), 2000)

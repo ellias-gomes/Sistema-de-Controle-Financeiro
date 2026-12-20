@@ -651,20 +651,51 @@ pub fn calculate_emergency_fund(
     annual_inflation_rate: f64,
     custom_liquid_assets: Option<f64>,
 ) -> AppResult<EmergencyFundOverview> {
-    let liquid_assets = if let Some(val) = custom_liquid_assets
+    let (all_income, all_expense): (f64, f64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN type = 'INCOME' THEN amount ELSE 0.0 END), 0.0),
+            COALESCE(SUM(CASE WHEN type = 'EXPENSE' THEN amount ELSE 0.0 END), 0.0)
+         FROM transactions",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let cash_balance = round2((all_income - all_expense).max(0.0));
+
+    let (inv_buy_total, inv_sell_total, emergency_investments_count): (f64, f64, usize) = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT operation_type, amount, current_value FROM investments WHERE is_emergency_fund = 1",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+            ))
+        })?;
+        let mut buys = 0.0f64;
+        let mut sells = 0.0f64;
+        let mut count = 0usize;
+        for row in rows {
+            let (op, amt, curr) = row?;
+            if op.eq_ignore_ascii_case("BUY") {
+                buys += curr.unwrap_or(amt);
+                count += 1;
+            } else if op.eq_ignore_ascii_case("SELL") {
+                sells += amt;
+            }
+        }
+        (buys, sells, count)
+    };
+    let emergency_investments_total = round2((inv_buy_total - inv_sell_total).max(0.0));
+
+    let (liquid_assets, reserve_source) = if let Some(val) = custom_liquid_assets
         && val >= 0.0
     {
-        val
+        (val, "custom".to_string())
+    } else if emergency_investments_count > 0 {
+        (emergency_investments_total, "investments".to_string())
     } else {
-        let (all_income, all_expense): (f64, f64) = conn.query_row(
-            "SELECT
-                COALESCE(SUM(CASE WHEN type = 'INCOME' THEN amount ELSE 0.0 END), 0.0),
-                COALESCE(SUM(CASE WHEN type = 'EXPENSE' THEN amount ELSE 0.0 END), 0.0)
-             FROM transactions",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        (all_income - all_expense).max(0.0)
+        (cash_balance, "cash".to_string())
     };
 
     let mut distinct_months: Vec<String> = Vec::new();
@@ -814,6 +845,10 @@ pub fn calculate_emergency_fund(
         annual_inflation_rate,
         targets,
         recurring_essential_monthly,
+        cash_balance,
+        emergency_investments_total,
+        emergency_investments_count,
+        reserve_source,
     })
 }
 

@@ -807,6 +807,57 @@ class TestFinFlowV2Backend(unittest.TestCase):
         self.assertEqual(summary["classes_count"], 2)
         self.assertEqual(summary["entries_count"], 4)
 
+    def test_14_emergency_fund_uses_selected_investments(self):
+        # Add essential expense of R$ 1000/month
+        crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Aluguel",
+                amount=1000.0,
+                date="2026-12-05",
+                type="EXPENSE",
+                category_id=self.cat_map["Moradia & Contas"],
+            ),
+        )
+
+        # Two investments: Tesouro Selic marked as emergency fund (current_value=6200), Ação NOT marked (5000)
+        inv_reserve = models.Investment(
+            name="Tesouro Selic 2029",
+            asset_class="FIXED_INCOME",
+            operation_type="BUY",
+            date="2026-12-01",
+            amount=6000.0,
+            current_value=6200.0,
+            is_emergency_fund=True,
+        )
+        inv_stock = models.Investment(
+            name="Ação XPTO",
+            asset_class="STOCKS",
+            operation_type="BUY",
+            date="2026-12-02",
+            amount=5000.0,
+            is_emergency_fund=False,
+        )
+        inv_redemption = models.Investment(
+            name="Tesouro Selic 2029",
+            asset_class="FIXED_INCOME",
+            operation_type="SELL",
+            date="2026-12-10",
+            amount=200.0,
+            is_emergency_fund=True,
+        )
+        self.db.add_all([inv_reserve, inv_stock, inv_redemption])
+        self.db.commit()
+
+        ef = crud.calculate_emergency_fund(self.db, lookback_months=3, annual_inflation_rate=4.5)
+        self.assertEqual(ef.reserve_source, "investments")
+        self.assertEqual(ef.emergency_investments_count, 1)
+        # 6200 - 200 = 6000 -> covers 6.0 months of R$ 1000 essential cost
+        self.assertEqual(ef.emergency_investments_total, 6000.0)
+        self.assertEqual(ef.current_liquid_assets, 6000.0)
+        self.assertEqual(ef.months_covered_essential, 6.0)
+        self.assertTrue(ef.targets[1].is_reached)  # 6 months target
+
 
 if __name__ == "__main__":
     unittest.main()

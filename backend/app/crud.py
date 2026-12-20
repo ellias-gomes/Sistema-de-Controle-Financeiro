@@ -651,14 +651,36 @@ def calculate_emergency_fund(
     annual_inflation_rate: float = 4.5,
     custom_liquid_assets: Optional[float] = None
 ) -> schemas.EmergencyFundOverview:
+    all_income = db.query(func.coalesce(func.sum(models.Transaction.amount), 0.0))\
+        .filter(models.Transaction.type == "INCOME").scalar()
+    all_expense = db.query(func.coalesce(func.sum(models.Transaction.amount), 0.0))\
+        .filter(models.Transaction.type == "EXPENSE").scalar()
+    cash_balance = round(max(0.0, float(all_income) - float(all_expense)), 2)
+
+    reserve_investments = db.query(models.Investment).filter(
+        models.Investment.is_emergency_fund == True
+    ).all()
+    inv_buy_total = 0.0
+    inv_sell_total = 0.0
+    emergency_investments_count = 0
+    for inv in reserve_investments:
+        op = (inv.operation_type or "BUY").upper()
+        if op == "BUY":
+            inv_buy_total += float(inv.current_value) if inv.current_value is not None else float(inv.amount or 0.0)
+            emergency_investments_count += 1
+        elif op == "SELL":
+            inv_sell_total += float(inv.amount or 0.0)
+    emergency_investments_total = round(max(0.0, inv_buy_total - inv_sell_total), 2)
+
     if custom_liquid_assets is not None and custom_liquid_assets >= 0:
         liquid_assets = float(custom_liquid_assets)
+        reserve_source = "custom"
+    elif emergency_investments_count > 0:
+        liquid_assets = emergency_investments_total
+        reserve_source = "investments"
     else:
-        all_income = db.query(func.coalesce(func.sum(models.Transaction.amount), 0.0))\
-            .filter(models.Transaction.type == "INCOME").scalar()
-        all_expense = db.query(func.coalesce(func.sum(models.Transaction.amount), 0.0))\
-            .filter(models.Transaction.type == "EXPENSE").scalar()
-        liquid_assets = max(0.0, float(all_income) - float(all_expense))
+        liquid_assets = cash_balance
+        reserve_source = "cash"
 
     distinct_months = [
         row[0] for row in db.query(func.distinct(func.substr(models.Transaction.date, 1, 7)))
@@ -755,5 +777,9 @@ def calculate_emergency_fund(
         months_covered_essential=months_covered_essential,
         months_covered_total=months_covered_total,
         annual_inflation_rate=annual_inflation_rate,
-        targets=targets
+        targets=targets,
+        cash_balance=cash_balance,
+        emergency_investments_total=emergency_investments_total,
+        emergency_investments_count=emergency_investments_count,
+        reserve_source=reserve_source,
     )

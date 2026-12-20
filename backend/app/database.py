@@ -79,7 +79,11 @@ def ensure_schema_migrations(target_engine=None):
         if "is_invoice" not in cat_existing_cols:
             conn.execute(text("ALTER TABLE categories ADD COLUMN is_invoice BOOLEAN DEFAULT 0"))
 
-        # Ensure `investments` table indexes exist
+        # Ensure `investments` table indexes and incremental columns exist
+        inv_rows = conn.execute(text("PRAGMA table_info(investments)")).fetchall()
+        inv_existing_cols = {row[1] for row in inv_rows}
+        if "is_emergency_fund" not in inv_existing_cols:
+            conn.execute(text("ALTER TABLE investments ADD COLUMN is_emergency_fund BOOLEAN DEFAULT 0"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_investments_date ON investments (date)"))
         conn.execute(text("CREATE INDEX IF NOT EXISTS ix_investments_asset_class ON investments (asset_class)"))
 

@@ -2059,3 +2059,114 @@ async fn test_17_investments_crud_filters_and_summary() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn test_18_emergency_fund_uses_selected_investments() {
+    let (app, _) = test_app();
+    let moradia_id = get_cat_id(&app, "Moradia & Contas").await;
+
+    // Essential expense of R$ 1000/month
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Aluguel",
+            "amount": 1000.0,
+            "date": "2026-12-05",
+            "type": "EXPENSE",
+            "category_id": moradia_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Reserve investment (current_value = 6200)
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/investments/",
+        Some(json!({
+            "name": "Tesouro Selic 2029",
+            "asset_class": "FIXED_INCOME",
+            "operation_type": "BUY",
+            "date": "2026-12-01",
+            "amount": 6000.0,
+            "current_value": 6200.0,
+            "is_emergency_fund": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Non-reserve stock (5000) must NOT be counted
+    let (st, stock) = send_json(
+        &app,
+        Method::POST,
+        "/api/investments/",
+        Some(json!({
+            "name": "Ação XPTO",
+            "asset_class": "STOCKS",
+            "operation_type": "BUY",
+            "date": "2026-12-02",
+            "amount": 5000.0,
+            "is_emergency_fund": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let stock_id = stock["id"].as_i64().unwrap();
+
+    // Reserve redemption (-200)
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/investments/",
+        Some(json!({
+            "name": "Tesouro Selic 2029",
+            "asset_class": "FIXED_INCOME",
+            "operation_type": "SELL",
+            "date": "2026-12-10",
+            "amount": 200.0,
+            "is_emergency_fund": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, ef) = send_json(
+        &app,
+        Method::GET,
+        "/api/projections/emergency-fund?lookback_months=3&annual_rate=4.5",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ef["reserve_source"], "investments");
+    assert_eq!(ef["emergency_investments_count"], 1);
+    assert_eq!(ef["emergency_investments_total"], 6000.0);
+    assert_eq!(ef["current_liquid_assets"], 6000.0);
+    assert_eq!(ef["months_covered_essential"], 6.0);
+    assert_eq!(ef["targets"][1]["is_reached"], true);
+
+    // Toggle stock into reserve via PUT -> total becomes 11000
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/investments/{}", stock_id),
+        Some(json!({ "is_emergency_fund": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, ef2) = send_json(
+        &app,
+        Method::GET,
+        "/api/projections/emergency-fund?lookback_months=3&annual_rate=4.5",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ef2["emergency_investments_count"], 2);
+    assert_eq!(ef2["current_liquid_assets"], 11000.0);
+}

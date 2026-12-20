@@ -452,7 +452,11 @@ function AppContent() {
 
               {currentTab === 'projections' && <InflationModule />}
 
-              {currentTab === 'emergency_fund' && <EmergencyFundCalculator />}
+              {currentTab === 'emergency_fund' && (
+                <EmergencyFundCalculator
+                  onNavigateInvestments={() => setCurrentTab('investments')}
+                />
+              )}
             </>
           )}
         </main>

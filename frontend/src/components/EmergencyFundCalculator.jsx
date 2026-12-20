@@ -5,15 +5,26 @@ import {
   Clock,
   CheckCircle2,
   AlertTriangle,
+  CheckSquare,
+  Square,
+  Briefcase,
 } from 'lucide-react';
-import { formatCurrency } from '../utils/formatters';
+import { formatCurrency, formatDateBR } from '../utils/formatters';
 import { api } from '../api';
+import { useUIFeedback } from './ToastProvider';
+import { ASSET_CLASS_OPTIONS } from './InvestmentModal';
 
-export default function EmergencyFundCalculator() {
+const CLASS_META = Object.fromEntries(ASSET_CLASS_OPTIONS.map((c) => [c.id, c]));
+
+export default function EmergencyFundCalculator({ onNavigateInvestments }) {
+  const { toast } = useUIFeedback();
   const [lookbackMonths, setLookbackMonths] = useState(3);
   const [annualRate, setAnnualRate] = useState(4.5);
   const [customAssets, setCustomAssets] = useState('');
   const [data, setData] = useState(null);
+  const [investments, setInvestments] = useState([]);
+  const [togglingId, setTogglingId] = useState(null);
+  const [bulkUpdating, setBulkUpdating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [useCustomAssets, setUseCustomAssets] = useState(false);
@@ -24,12 +35,16 @@ export default function EmergencyFundCalculator() {
     try {
       const parsedAssets =
         useCustomAssets && customAssets !== '' ? parseFloat(customAssets) : null;
-      const res = await api.getEmergencyFundOverview({
-        lookbackMonths,
-        annualRate,
-        customLiquidAssets: parsedAssets,
-      });
+      const [res, invList] = await Promise.all([
+        api.getEmergencyFundOverview({
+          lookbackMonths,
+          annualRate,
+          customLiquidAssets: parsedAssets,
+        }),
+        api.getInvestments({ operation_type: 'BUY' }).catch(() => []),
+      ]);
       setData(res);
+      setInvestments(Array.isArray(invList) ? invList : []);
       if (!useCustomAssets && res.current_liquid_assets !== undefined) {
         setCustomAssets(String(res.current_liquid_assets));
       }
@@ -45,10 +60,59 @@ export default function EmergencyFundCalculator() {
     loadData();
   }, [lookbackMonths, annualRate, useCustomAssets]);
 
+  const handleToggleInvestmentReserve = async (inv) => {
+    try {
+      setTogglingId(inv.id);
+      await api.updateInvestment(inv.id, {
+        is_emergency_fund: !inv.is_emergency_fund,
+      });
+      await loadData();
+    } catch (err) {
+      toast.error(err.message || 'Erro ao atualizar seleção da reserva.');
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const handleBulkReserveUpdate = async (mode) => {
+    const targets = investments.filter((inv) => {
+      const desired = mode === 'FIXED_INCOME' ? inv.asset_class === 'FIXED_INCOME' : false;
+      return Boolean(inv.is_emergency_fund) !== desired;
+    });
+    if (targets.length === 0) return;
+
+    try {
+      setBulkUpdating(true);
+      await Promise.all(
+        targets.map((inv) =>
+          api.updateInvestment(inv.id, {
+            is_emergency_fund: mode === 'FIXED_INCOME',
+          })
+        )
+      );
+      await loadData();
+      toast.success(
+        mode === 'FIXED_INCOME'
+          ? 'Ativos de Renda Fixa selecionados para a reserva.'
+          : 'Seleção de investimentos da reserva limpa.'
+      );
+    } catch (err) {
+      toast.error(err.message || 'Erro ao atualizar seleção em lote.');
+    } finally {
+      setBulkUpdating(false);
+    }
+  };
+
   const handleApplyCustomAssets = (e) => {
     e.preventDefault();
     loadData();
   };
+
+  const selectedInvestments = investments.filter((inv) => inv.is_emergency_fund);
+  const selectedTotal = selectedInvestments.reduce(
+    (sum, inv) => sum + (inv.current_value !== null && inv.current_value !== undefined ? Number(inv.current_value) : Number(inv.amount || 0)),
+    0
+  );
 
   const getStatusBadge = (monthsCovered) => {
     if (monthsCovered >= 12) {
@@ -142,13 +206,19 @@ export default function EmergencyFundCalculator() {
         {/* Custom liquid assets simulator */}
         <div className="p-4 sm:p-5">
           <div className="flex items-center justify-between mb-2 gap-2">
-            <span className="ledger-label">PATRIMÔNIO LÍQUIDO</span>
+            <span className="ledger-label">
+              {useCustomAssets
+                ? 'VALOR SIMULADO'
+                : data?.reserve_source === 'investments'
+                ? 'RESERVA EM INVESTIMENTOS'
+                : 'PATRIMÔNIO LÍQUIDO (CAIXA)'}
+            </span>
             <button
               type="button"
               onClick={() => setUseCustomAssets(!useCustomAssets)}
               className="font-mono text-[10px] uppercase tracking-wider text-ink-secondary hover:text-ink underline"
             >
-              {useCustomAssets ? 'Usar saldo do app' : 'Simular valor'}
+              {useCustomAssets ? 'Usar valor real' : 'Simular valor'}
             </button>
           </div>
           <form onSubmit={handleApplyCustomAssets} className="flex gap-2">
@@ -214,7 +284,13 @@ export default function EmergencyFundCalculator() {
 
                 <div className="pt-2 flex flex-wrap gap-6 font-mono text-xs tabular-nums">
                   <div>
-                    <span className="ledger-label block">PATRIMÔNIO LÍQUIDO</span>
+                    <span className="ledger-label block">
+                      {data.reserve_source === 'investments'
+                        ? 'RESERVA SELECIONADA'
+                        : data.reserve_source === 'custom'
+                        ? 'PATRIMÔNIO SIMULADO'
+                        : 'SALDO EM CAIXA'}
+                    </span>
                     <strong className="text-ink text-sm font-semibold">
                       {formatCurrency(data.current_liquid_assets)}
                     </strong>
@@ -225,6 +301,14 @@ export default function EmergencyFundCalculator() {
                       {formatCurrency(data.monthly_essential_avg)}/mês
                     </strong>
                   </div>
+                  {data.reserve_source === 'investments' && data.cash_balance > 0 && (
+                    <div>
+                      <span className="ledger-label block">SALDO EM CAIXA (FORA)</span>
+                      <strong className="text-ink-secondary text-sm font-medium">
+                        {formatCurrency(data.cash_balance)}
+                      </strong>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -259,6 +343,131 @@ export default function EmergencyFundCalculator() {
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Reserve Investments Selector */}
+          <div className="ledger-strip">
+            <div className="px-5 py-3.5 border-b border-line bg-subtle/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <span className="ledger-label block">
+                  INVESTIMENTOS NA RESERVA DE LIQUIDEZ
+                </span>
+                <p className="text-xs text-ink-secondary mt-0.5">
+                  Marque os aportes que compõem sua reserva para calcular quanto você já guardou para custos essenciais.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
+                <span className="stamp border-ledger/40 bg-ledger-soft text-ledger tabular-nums">
+                  {selectedInvestments.length}/{investments.length} · {formatCurrency(selectedTotal)}
+                </span>
+                {investments.some((i) => i.asset_class === 'FIXED_INCOME') && (
+                  <button
+                    type="button"
+                    disabled={bulkUpdating}
+                    onClick={() => handleBulkReserveUpdate('FIXED_INCOME')}
+                    className="btn-hairline h-7 px-2.5 text-[11px]"
+                  >
+                    Renda Fixa
+                  </button>
+                )}
+                {selectedInvestments.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={bulkUpdating}
+                    onClick={() => handleBulkReserveUpdate('CLEAR')}
+                    className="btn-hairline h-7 px-2.5 text-[11px]"
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {investments.length > 0 ? (
+              <div className="divide-y divide-line">
+                {investments.map((inv) => {
+                  const isSelected = Boolean(inv.is_emergency_fund);
+                  const meta = CLASS_META[inv.asset_class] || CLASS_META.OTHER;
+                  const val =
+                    inv.current_value !== null && inv.current_value !== undefined
+                      ? Number(inv.current_value)
+                      : Number(inv.amount || 0);
+                  const isBusy = togglingId === inv.id || bulkUpdating;
+
+                  return (
+                    <button
+                      key={inv.id}
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleToggleInvestmentReserve(inv)}
+                      className={`w-full px-5 py-3 flex items-center justify-between gap-3 text-left transition-colors hover:bg-subtle/60 disabled:opacity-60 ${
+                        isSelected ? 'bg-ledger-soft/30' : 'bg-surface'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        {isSelected ? (
+                          <CheckSquare className="w-4 h-4 text-ledger flex-shrink-0" />
+                        ) : (
+                          <Square className="w-4 h-4 text-ink-muted flex-shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-xs font-medium text-ink truncate">
+                              {inv.name}
+                            </span>
+                            {inv.ticker && (
+                              <span className="stamp border-line bg-subtle text-ink-secondary flex-shrink-0">
+                                {inv.ticker}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-muted mt-0.5 font-mono">
+                            <span className="inline-flex items-center gap-1">
+                              <span
+                                className="w-1.5 h-1.5 rounded-[2px]"
+                                style={{ backgroundColor: meta.color }}
+                              />
+                              {meta.label}
+                            </span>
+                            {inv.institution && <span>· {inv.institution}</span>}
+                            <span>· {formatDateBR(inv.date)}</span>
+                            {inv.indexer && <span>· {inv.indexer}</span>}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="text-right flex-shrink-0 font-mono tabular-nums">
+                        <div className={`text-xs font-semibold ${isSelected ? 'text-ledger' : 'text-ink'}`}>
+                          {formatCurrency(val)}
+                        </div>
+                        {inv.current_value !== null && inv.current_value !== undefined && Math.abs(val - inv.amount) >= 0.01 && (
+                          <div className="text-[10px] text-ink-muted">
+                            Aportado: {formatCurrency(inv.amount)}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-6 text-center space-y-2">
+                <Briefcase className="w-5 h-5 text-ink-muted mx-auto" />
+                <p className="text-xs text-ink-secondary">
+                  Nenhum aporte de investimento cadastrado ainda.
+                </p>
+                {onNavigateInvestments && (
+                  <button
+                    type="button"
+                    onClick={onNavigateInvestments}
+                    className="btn-hairline h-8"
+                  >
+                    Ir para Investimentos
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 3 Target Profile Cards */}

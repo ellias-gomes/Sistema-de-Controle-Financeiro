@@ -315,6 +315,10 @@ pub struct EmergencyFundOverview {
     pub annual_inflation_rate: f64,
     pub targets: Vec<EmergencyFundTarget>,
     pub recurring_essential_monthly: f64,
+    pub cash_balance: f64,
+    pub emergency_investments_total: f64,
+    pub emergency_investments_count: usize,
+    pub reserve_source: String,
 }
 
 // ==========================================
@@ -884,6 +888,7 @@ pub struct Investment {
     pub current_value: Option<f64>,
     pub indexer: Option<String>,
     pub maturity_date: Option<String>,
+    pub is_emergency_fund: bool,
     pub notes: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
@@ -951,6 +956,8 @@ pub struct InvestmentCreateReq {
     pub indexer: Option<String>,
     #[serde(default, deserialize_with = "de_opt_str_nonempty")]
     pub maturity_date: Option<String>,
+    #[serde(default, deserialize_with = "de_flex_bool")]
+    pub is_emergency_fund: bool,
     #[serde(default, deserialize_with = "de_opt_str_nonempty")]
     pub notes: Option<String>,
 }
@@ -981,6 +988,8 @@ pub struct InvestmentUpdateReq {
     pub indexer: Patch<String>,
     #[serde(default, deserialize_with = "de_patch_opt_string")]
     pub maturity_date: Patch<String>,
+    #[serde(default, deserialize_with = "de_patch_bool")]
+    pub is_emergency_fund: Patch<bool>,
     #[serde(default, deserialize_with = "de_patch_opt_string")]
     pub notes: Patch<String>,
 }
