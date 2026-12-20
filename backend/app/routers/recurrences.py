@@ -16,6 +16,7 @@ from ..services.recurrences import (
     get_recurrences_month_summary,
     detect_recurring_candidates,
     reconcile_unlinked_transactions_for_item,
+    sync_recurring_amount_from_tx,
 )
 from ..services.categorizer import clean_bank_description
 
@@ -127,6 +128,11 @@ def confirm_recurrence_occurrence(
         recurring_period=payload.period,
     )
     db.add(tx)
+    db.flush()
+    if payload.actual_amount is not None:
+        sync_recurring_amount_from_tx(
+            db, item.id, tx_date, final_amount, exclude_tx_id=tx.id
+        )
     db.commit()
     db.refresh(tx)
     return tx

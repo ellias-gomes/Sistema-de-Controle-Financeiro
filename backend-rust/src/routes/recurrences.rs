@@ -23,7 +23,7 @@ use crate::serde_helpers::Patch;
 use crate::services::categorizer::clean_bank_description;
 use crate::services::recurrences::{
     detect_recurring_candidates, get_recurrences_month_summary,
-    reconcile_unlinked_transactions_for_item,
+    reconcile_unlinked_transactions_for_item, sync_recurring_amount_from_tx,
 };
 use crate::utils::{
     current_month_str, is_valid_date_format, parse_bool_query, round2, today_local, truncate_chars,
@@ -477,6 +477,15 @@ async fn confirm_recurrence_occurrence(
                 ],
             )?;
             let new_id = db_tx.last_insert_rowid();
+            if payload.actual_amount.is_some() {
+                let _ = sync_recurring_amount_from_tx(
+                    &db_tx,
+                    item.id,
+                    &tx_date,
+                    final_amount,
+                    Some(new_id),
+                )?;
+            }
             db_tx.commit()?;
 
             get_transaction_by_id(conn, new_id)?

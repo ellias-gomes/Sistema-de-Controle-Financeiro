@@ -19,7 +19,7 @@ use crate::serde_helpers::Patch;
 use crate::services::categorizer::{clean_bank_description, learn_or_update_rule};
 use crate::services::recurrences::{
     cleanup_auto_generated_duplicates, find_matching_unpaid_occurrence,
-    remove_auto_generated_placeholder_for_period,
+    remove_auto_generated_placeholder_for_period, sync_recurring_amount_from_tx,
 };
 use crate::utils::{is_valid_date_format, parse_bool_query, round2, truncate_chars, utc_now_db};
 
@@ -387,6 +387,15 @@ async fn create_transaction(
                 ],
             )?;
             let new_id = db_tx.last_insert_rowid();
+            if let Some(rid) = final_rec_id {
+                let _ = sync_recurring_amount_from_tx(
+                    &db_tx,
+                    rid,
+                    &payload.date,
+                    tx_amount,
+                    Some(new_id),
+                )?;
+            }
             db_tx.commit()?;
 
             if payload.learn_rule
@@ -517,6 +526,16 @@ async fn update_transaction(
                     tx_id
                 ],
             )?;
+
+            if let Some(rid) = final_recurring_id {
+                let _ = sync_recurring_amount_from_tx(
+                    conn,
+                    rid,
+                    &final_date,
+                    final_amount,
+                    Some(tx_id),
+                )?;
+            }
 
             if payload.learn_rule
                 && let Some(cid) = final_category_id

@@ -13,6 +13,7 @@ use crate::routes::{parse_json_or_default, AppState};
 use crate::services::categorizer::{clean_bank_description, learn_or_update_rule};
 use crate::services::recurrences::{
     find_matching_unpaid_occurrence, remove_auto_generated_placeholder_for_period,
+    sync_recurring_amount_from_tx,
 };
 use crate::services::statement_parser::process_statement_file;
 use crate::utils::{round2, utc_now_db};
@@ -198,6 +199,16 @@ async fn confirm_import(
                         final_rec_period,
                         now
                     ])?;
+                    let inserted_id = db_tx.last_insert_rowid();
+                    if let Some(rid) = final_rec_id {
+                        let _ = sync_recurring_amount_from_tx(
+                            &db_tx,
+                            rid,
+                            &date_str,
+                            amount,
+                            Some(inserted_id),
+                        )?;
+                    }
 
                     created += 1;
                     if tx_type == "EXPENSE" && amount > 0.0 {

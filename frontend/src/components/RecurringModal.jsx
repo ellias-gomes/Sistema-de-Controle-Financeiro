@@ -704,7 +704,7 @@ export default function RecurringModal({
               />
               <span className="text-xs text-ink-secondary leading-relaxed">
                 <strong className="text-ink font-semibold block">Valor aproximado / variável</strong>
-                Permite variação de até ±35% ao conciliar no extrato (ex: conta de luz).
+                Permite variação maior ao conciliar (ex: conta de luz). O valor previsto se adapta automaticamente ao último lançamento real.
               </span>
             </label>
 

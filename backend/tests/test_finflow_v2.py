@@ -669,6 +669,86 @@ class TestFinFlowV2Backend(unittest.TestCase):
         self.assertEqual(refreshed_sal.recurring_id, rec_sal.id)
         self.assertEqual(refreshed_sal.recurring_period, "2026-11")
 
+    def test_12_recurring_amount_adapts_to_latest_real_transaction(self):
+        moradia_id = self.cat_map["Moradia & Contas"]
+
+        # Create fixed electricity bill at R$ 150 (even with is_variable_amount=False)
+        rec = create_recurrence(
+            schemas.RecurringItemCreate(
+                title="Conta de Luz",
+                description="CONTA DE LUZ ENEL",
+                amount=150.0,
+                is_variable_amount=False,
+                type="EXPENSE",
+                category_id=moradia_id,
+                kind="FIXED_BILL",
+                frequency="MONTHLY",
+                day_of_month=10,
+                start_date="2026-10-01",
+                auto_create_transaction=False,
+            ),
+            db=self.db,
+        )
+
+        # Month 2026-10: paid R$ 150
+        crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="CONTA DE LUZ ENEL",
+                amount=150.0,
+                date="2026-10-10",
+                type="EXPENSE",
+                category_id=moradia_id,
+            ),
+        )
+        # Month 2026-11: consumption rises to R$ 200 (+33.3% / amt_diff_ratio = 0.25)
+        tx_nov = crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="CONTA DE LUZ ENEL",
+                amount=200.0,
+                date="2026-11-10",
+                type="EXPENSE",
+                category_id=moradia_id,
+            ),
+        )
+        self.assertEqual(tx_nov.recurring_id, rec.id)
+        self.assertEqual(tx_nov.recurring_period, "2026-11")
+
+        # Recurring rule automatically adapts from 150 to 200
+        refreshed_rec = self.db.query(models.RecurringItem).filter(models.RecurringItem.id == rec.id).first()
+        self.assertEqual(refreshed_rec.amount, 200.0)
+
+        # Next month (2026-12) forecast uses R$ 200, not R$ 150
+        dec_summary = get_recurrences_month_summary(self.db, "2026-12")
+        self.assertEqual(dec_summary["pending_expenses"], 200.0)
+
+        # Backfilling an OLDER transaction (2026-09 at R$ 140) must NOT downgrade from 200 to 140
+        rec_item = self.db.query(models.RecurringItem).filter(models.RecurringItem.id == rec.id).first()
+        rec_item.start_date = "2026-09-01"
+        self.db.commit()
+        crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="CONTA DE LUZ ENEL",
+                amount=140.0,
+                date="2026-09-10",
+                type="EXPENSE",
+                category_id=moradia_id,
+            ),
+        )
+        refreshed_rec2 = self.db.query(models.RecurringItem).filter(models.RecurringItem.id == rec.id).first()
+        self.assertEqual(refreshed_rec2.amount, 200.0)
+
+        # Confirming 2026-12 with actual_amount=220 updates the rule to 220
+        confirm_recurrence_occurrence(
+            rec_id=rec.id,
+            payload=schemas.RecurrenceConfirmRequest(period="2026-12", date="2026-12-10", actual_amount=220.0),
+            db=self.db,
+        )
+        refreshed_rec3 = self.db.query(models.RecurringItem).filter(models.RecurringItem.id == rec.id).first()
+        self.assertEqual(refreshed_rec3.amount, 220.0)
+
 
 if __name__ == "__main__":
     unittest.main()

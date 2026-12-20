@@ -6,6 +6,7 @@ from ..services.categorizer import clean_bank_description, learn_or_update_rule
 from ..services.recurrences import (
     find_matching_unpaid_occurrence,
     remove_auto_generated_placeholder_for_period,
+    sync_recurring_amount_from_tx,
 )
 
 bp = Blueprint("import_statements", __name__, url_prefix="/api/import")
@@ -125,6 +126,11 @@ def confirm_import():
                     recurring_period=recurring_period,
                 )
                 db.add(tx)
+                db.flush()
+                if recurring_id is not None:
+                    sync_recurring_amount_from_tx(
+                        db, recurring_id, date_str, amount, exclude_tx_id=tx.id
+                    )
                 created_count += 1
                 if tx_type == "EXPENSE" and amount > 0:
                     total_expense_imported = round(total_expense_imported + amount, 2)

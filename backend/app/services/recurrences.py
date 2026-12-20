@@ -280,6 +280,13 @@ def get_month_occurrences(
                         best_utx.recurring_id = item.id
                         best_utx.recurring_period = period
                         db.flush()
+                        sync_recurring_amount_from_tx(
+                            db,
+                            item.id,
+                            best_utx.date,
+                            float(best_utx.amount),
+                            exclude_tx_id=best_utx.id,
+                        )
                         auto_created_any = True
                     matched_tx = best_utx
                     claimed_unlinked_ids.add(best_utx.id)
@@ -464,14 +471,11 @@ def score_statement_tx_for_occurrence(
     clean_tx = clean_bank_description(tx_desc)
     norm_tx = normalize_text(tx_desc)
 
-    # 1. Amount check
+    # 1. Basic amount check
     expected_amt = occ["expected_amount"]
-    if expected_amt <= 0:
+    if expected_amt <= 0 or tx_amount <= 0:
         return None
     amt_diff_ratio = abs(tx_amount - expected_amt) / max(tx_amount, expected_amt)
-    max_tolerance = 0.35 if occ["is_variable_amount"] else 0.08
-    if amt_diff_ratio > max_tolerance and abs(tx_amount - expected_amt) > 2.50:
-        return None
 
     # 2. Date proximity check
     dt_due = None
@@ -504,14 +508,27 @@ def score_statement_tx_for_occurrence(
         elif cand_clean:
             text_sim = max(text_sim, compute_similarity(clean_tx, cand_clean, tx_amount, expected_amt))
 
-    # For same-month monthly matches with >10 days offset (e.g. due day 30, paid day 13),
-    # require strong text match and exact/near-exact amount to avoid false positives.
-    if days_diff > 10 and (text_sim < 0.85 or amt_diff_ratio > 0.01):
-        return None
+    # 4. Adaptive amount tolerance:
+    #    - For same-month monthly matches >10 days away, stay strict (avoid cross-matching advance/salary).
+    #    - For variable items with very strong text match near the due date, accept larger swings (e.g. power bill jump).
+    #    - For fixed items with very strong text match within 7 days, allow up to ±40% so increases (e.g. 150 -> 200)
+    #      still reconcile and adapt the recurring forecast automatically.
+    if days_diff > 10:
+        if text_sim < 0.85 or amt_diff_ratio > 0.01:
+            return None
+    else:
+        if occ["is_variable_amount"]:
+            max_tolerance = 0.60
+            if text_sim >= 0.90:
+                max_tolerance = 1.0  # allow any positive amount for near-exact variable bill names
+        else:
+            max_tolerance = 0.40 if (text_sim >= 0.85 and days_diff <= 7) else 0.08
+        if amt_diff_ratio > max_tolerance and abs(tx_amount - expected_amt) > 2.50:
+            return None
 
     # Combine text similarity + date proximity + exact amount bonus
     date_bonus = 0.12 if days_diff <= 2 else (0.06 if days_diff <= 5 else 0.0)
-    amt_bonus = 0.12 if amt_diff_ratio <= 0.01 else 0.04
+    amt_bonus = 0.12 if amt_diff_ratio <= 0.01 else (0.04 if amt_diff_ratio <= 0.35 else 0.0)
     total_score = text_sim + date_bonus + amt_bonus
 
     if text_sim >= 0.45 and total_score >= 0.65:
@@ -667,6 +684,48 @@ def find_matching_period_for_transaction(item: RecurringItem, tx_date: str) -> O
     return best["period"]
 
 
+def sync_recurring_amount_from_tx(
+    db: Session,
+    recurring_id: int,
+    tx_date: str,
+    tx_amount: float,
+    exclude_tx_id: Optional[int] = None,
+) -> bool:
+    """
+    Adapts a RecurringItem's expected `amount` to match a newly confirmed, imported, or
+    updated real transaction — ONLY when that transaction is at least as recent as the
+    newest other real transaction linked to the same recurrence (so backfilling an older
+    statement never downgrades the current forecast).
+    """
+    if not recurring_id or not tx_date or tx_amount is None or float(tx_amount) <= 0:
+        return False
+
+    item = db.query(RecurringItem).filter(RecurringItem.id == recurring_id).first()
+    if not item:
+        return False
+
+    rounded_amt = round(float(tx_amount), 2)
+    if abs(rounded_amt - float(item.amount)) < 0.01:
+        return False
+
+    other_txs = (
+        db.query(Transaction)
+        .filter(Transaction.recurring_id == recurring_id)
+        .all()
+    )
+    for other in other_txs:
+        if exclude_tx_id is not None and other.id == exclude_tx_id:
+            continue
+        if is_auto_generated_recurring_tx(other):
+            continue
+        if other.date and other.date > tx_date:
+            return False
+
+    item.amount = rounded_amt
+    item.updated_at = datetime.utcnow()
+    return True
+
+
 def remove_auto_generated_placeholder_for_period(
     db: Session,
     recurring_id: int,
@@ -720,7 +779,9 @@ def cleanup_auto_generated_duplicates(db: Session, target_month: Optional[str] =
     total_replaced = 0
     items = db.query(RecurringItem).filter(RecurringItem.id.in_(rec_ids)).all()
     for item in items:
-        total_replaced += reconcile_unlinked_transactions_for_item(db, item, source_transaction_id=None)
+        total_replaced += reconcile_unlinked_transactions_for_item(
+            db, item, source_transaction_id=None, sync_amount=True
+        )
     if total_replaced > 0:
         db.commit()
     return total_replaced
@@ -730,6 +791,7 @@ def reconcile_unlinked_transactions_for_item(
     db: Session,
     item: RecurringItem,
     source_transaction_id: Optional[int] = None,
+    sync_amount: bool = False,
 ) -> int:
     """
     Links the originating transaction (when converted from an existing transaction) and any
@@ -823,6 +885,15 @@ def reconcile_unlinked_transactions_for_item(
                 best_utx.recurring_period = occ["period"]
                 claimed_periods.add(occ["period"])
                 claimed_tx_ids.add(best_utx.id)
+                if sync_amount:
+                    db.flush()
+                    sync_recurring_amount_from_tx(
+                        db,
+                        item.id,
+                        best_utx.date,
+                        float(best_utx.amount),
+                        exclude_tx_id=best_utx.id,
+                    )
                 linked_count += 1
 
     return linked_count

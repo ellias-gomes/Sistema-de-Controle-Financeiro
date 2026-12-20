@@ -387,6 +387,13 @@ pub fn get_month_occurrences_with_options(
                             "UPDATE transactions SET recurring_id = ?1, recurring_period = ?2 WHERE id = ?3",
                             params![item.id, period, best_utx.id],
                         )?;
+                        let _ = sync_recurring_amount_from_tx(
+                            conn,
+                            item.id,
+                            &best_utx.date,
+                            best_utx.amount,
+                            Some(best_utx.id),
+                        )?;
                     }
                     let mut linked_utx = best_utx.clone();
                     linked_utx.recurring_id = Some(item.id);
@@ -655,15 +662,11 @@ fn score_statement_tx_for_occurrence(
     let norm_tx = normalize_text(tx_desc);
 
     let expected_amt = occ.expected_amount;
-    if expected_amt <= 0.0 {
+    if expected_amt <= 0.0 || tx_amount <= 0.0 {
         return None;
     }
 
     let amt_diff_ratio = (tx_amount - expected_amt).abs() / tx_amount.max(expected_amt);
-    let max_tolerance = if occ.is_variable_amount { 0.35 } else { 0.08 };
-    if amt_diff_ratio > max_tolerance && (tx_amount - expected_amt).abs() > 2.50 {
-        return None;
-    }
 
     let dt_due_opt = NaiveDate::parse_from_str(&occ.due_date, "%Y-%m-%d").ok();
     let days_diff = dt_due_opt
@@ -716,10 +719,30 @@ fn score_statement_tx_for_occurrence(
         }
     }
 
-    // For same-month monthly matches with >10 days offset (e.g. due day 30, paid day 13),
-    // require strong text match and exact/near-exact amount to avoid false positives.
-    if days_diff > 10 && (text_sim < 0.85 || amt_diff_ratio > 0.01) {
-        return None;
+    // Adaptive amount tolerance:
+    // - Same-month monthly matches >10 days away remain strict to avoid cross-matching advance/salary.
+    // - Variable items with very strong text match near the due date accept larger swings.
+    // - Fixed items with very strong text match within 7 days allow up to ±40% so increases (e.g. 150 -> 200)
+    //   still reconcile and adapt the recurring forecast automatically.
+    if days_diff > 10 {
+        if text_sim < 0.85 || amt_diff_ratio > 0.01 {
+            return None;
+        }
+    } else {
+        let max_tolerance = if occ.is_variable_amount {
+            if text_sim >= 0.90 {
+                1.0
+            } else {
+                0.60
+            }
+        } else if text_sim >= 0.85 && days_diff <= 7 {
+            0.40
+        } else {
+            0.08
+        };
+        if amt_diff_ratio > max_tolerance && (tx_amount - expected_amt).abs() > 2.50 {
+            return None;
+        }
     }
 
     let date_bonus = if days_diff <= 2 {
@@ -729,7 +752,13 @@ fn score_statement_tx_for_occurrence(
     } else {
         0.0
     };
-    let amt_bonus = if amt_diff_ratio <= 0.01 { 0.12 } else { 0.04 };
+    let amt_bonus = if amt_diff_ratio <= 0.01 {
+        0.12
+    } else if amt_diff_ratio <= 0.35 {
+        0.04
+    } else {
+        0.0
+    };
     let total_score = text_sim + date_bonus + amt_bonus;
 
     if text_sim >= 0.45 && total_score >= 0.65 {
@@ -950,6 +979,84 @@ pub fn find_matching_period_for_transaction(
         .map(|o| o.period)
 }
 
+/// Adapts a `recurring_items.amount` to match a newly confirmed, imported, or updated
+/// real transaction — ONLY when that transaction is at least as recent as the newest
+/// other real transaction linked to the same recurrence (so backfilling an older
+/// statement never downgrades the current forecast).
+pub fn sync_recurring_amount_from_tx(
+    conn: &Connection,
+    recurring_id: i64,
+    tx_date: &str,
+    tx_amount: f64,
+    exclude_tx_id: Option<i64>,
+) -> AppResult<bool> {
+    if tx_date.is_empty() || tx_amount <= 0.0 {
+        return Ok(false);
+    }
+
+    let current_amount_opt: Option<f64> = {
+        let mut stmt = conn.prepare_cached("SELECT amount FROM recurring_items WHERE id = ?1 LIMIT 1")?;
+        let mut rows = stmt.query_map(params![recurring_id], |r| r.get(0))?;
+        match rows.next() {
+            Some(r) => Some(r?),
+            None => None,
+        }
+    };
+    let Some(current_amount) = current_amount_opt else {
+        return Ok(false);
+    };
+
+    let rounded_amt = round2(tx_amount);
+    if (rounded_amt - current_amount).abs() < 0.01 {
+        return Ok(false);
+    }
+
+    let note_prefix = format!("{}%", AUTO_GENERATED_NOTE_PREFIX);
+    let has_newer_real: bool = if let Some(ex_id) = exclude_tx_id {
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM transactions
+                WHERE recurring_id = ?1
+                  AND id != ?2
+                  AND date > ?3
+                  AND NOT (
+                    (external_id IS NULL OR external_id = '')
+                    AND UPPER(COALESCE(categorization_source, '')) = 'RECURRING'
+                    AND TRIM(COALESCE(notes, '')) LIKE ?4
+                  )
+            )",
+            params![recurring_id, ex_id, tx_date, note_prefix],
+            |r| r.get(0),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM transactions
+                WHERE recurring_id = ?1
+                  AND date > ?2
+                  AND NOT (
+                    (external_id IS NULL OR external_id = '')
+                    AND UPPER(COALESCE(categorization_source, '')) = 'RECURRING'
+                    AND TRIM(COALESCE(notes, '')) LIKE ?3
+                  )
+            )",
+            params![recurring_id, tx_date, note_prefix],
+            |r| r.get(0),
+        )?
+    };
+
+    if has_newer_real {
+        return Ok(false);
+    }
+
+    let now = utc_now_db();
+    conn.execute(
+        "UPDATE recurring_items SET amount = ?1, updated_at = ?2 WHERE id = ?3",
+        params![rounded_amt, now, recurring_id],
+    )?;
+    Ok(true)
+}
+
 pub fn remove_auto_generated_placeholder_for_period(
     conn: &Connection,
     recurring_id: i64,
@@ -1028,7 +1135,9 @@ pub fn cleanup_auto_generated_duplicates(
     let mut total_linked = 0usize;
     for rid in rec_ids {
         if let Some(item) = get_recurring_by_id(conn, rid)? {
-            total_linked += reconcile_unlinked_transactions_for_item(conn, &item, None)?;
+            total_linked += reconcile_unlinked_transactions_for_item_with_options(
+                conn, &item, None, true,
+            )?;
         }
     }
     Ok(total_linked)
@@ -1038,6 +1147,15 @@ pub fn reconcile_unlinked_transactions_for_item(
     conn: &Connection,
     item: &RecurringItemOut,
     source_transaction_id: Option<i64>,
+) -> AppResult<usize> {
+    reconcile_unlinked_transactions_for_item_with_options(conn, item, source_transaction_id, false)
+}
+
+pub fn reconcile_unlinked_transactions_for_item_with_options(
+    conn: &Connection,
+    item: &RecurringItemOut,
+    source_transaction_id: Option<i64>,
+    sync_amount: bool,
 ) -> AppResult<usize> {
     let mut linked_count = 0usize;
     let cat_map = load_category_map(conn)?;
@@ -1166,6 +1284,15 @@ pub fn reconcile_unlinked_transactions_for_item(
                     "UPDATE transactions SET recurring_id = ?1, recurring_period = ?2 WHERE id = ?3",
                     params![item.id, occ.period, best_utx.id],
                 )?;
+                if sync_amount {
+                    let _ = sync_recurring_amount_from_tx(
+                        conn,
+                        item.id,
+                        &best_utx.date,
+                        best_utx.amount,
+                        Some(best_utx.id),
+                    )?;
+                }
                 claimed_periods.insert(occ.period.clone());
                 claimed_tx_ids.insert(best_utx.id);
                 linked_count += 1;

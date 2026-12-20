@@ -10,6 +10,7 @@ from .services.recurrences import (
     compute_equivalent_amounts,
     find_matching_unpaid_occurrence,
     remove_auto_generated_placeholder_for_period,
+    sync_recurring_amount_from_tx,
 )
 
 
@@ -188,6 +189,11 @@ def create_transaction(db: Session, tx: schemas.TransactionCreate):
         recurring_period=recurring_period,
     )
     db.add(db_tx)
+    db.flush()
+    if recurring_id is not None:
+        sync_recurring_amount_from_tx(
+            db, recurring_id, db_tx.date, float(db_tx.amount), exclude_tx_id=db_tx.id
+        )
     db.commit()
     db.refresh(db_tx)
 
@@ -219,6 +225,11 @@ def update_transaction(db: Session, tx_id: int, tx_data: schemas.TransactionUpda
     if not db_tx.normalized_description:
         db_tx.normalized_description = clean_bank_description(db_tx.description)
 
+    db.flush()
+    if db_tx.recurring_id is not None and ("amount" in data or "date" in data or "recurring_id" in data):
+        sync_recurring_amount_from_tx(
+            db, db_tx.recurring_id, db_tx.date, float(db_tx.amount), exclude_tx_id=db_tx.id
+        )
     db.commit()
     db.refresh(db_tx)
 

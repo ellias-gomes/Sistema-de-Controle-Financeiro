@@ -1781,3 +1781,145 @@ async fn test_15_dual_advance_day_15_and_salary_day_30_match_closest_tx_without_
     assert_eq!(refreshed_sal["recurring_id"], rec_sal_id);
     assert_eq!(refreshed_sal["recurring_period"], "2026-11");
 }
+
+#[tokio::test]
+async fn test_16_recurring_amount_adapts_to_latest_real_transaction() {
+    let (app, _) = test_app();
+    let moradia_id = get_cat_id(&app, "Moradia & Contas").await;
+
+    // 1. Create fixed electricity bill at R$ 150 (even with is_variable_amount = false)
+    let (st, rec) = send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences/",
+        Some(json!({
+            "title": "Conta de Luz",
+            "description": "CONTA DE LUZ ENEL",
+            "amount": 150.0,
+            "is_variable_amount": false,
+            "type": "EXPENSE",
+            "category_id": moradia_id,
+            "kind": "FIXED_BILL",
+            "frequency": "MONTHLY",
+            "day_of_month": 10,
+            "start_date": "2026-10-01",
+            "auto_create_transaction": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rec_id = rec["id"].as_i64().unwrap();
+
+    // 2. October paid at R$ 150
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "CONTA DE LUZ ENEL",
+            "amount": 150.0,
+            "date": "2026-10-10",
+            "type": "EXPENSE",
+            "category_id": moradia_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 3. November jumps to R$ 200 (amt_diff_ratio = 0.25) -> matches and adapts rule to 200
+    let (st, tx_nov) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "CONTA DE LUZ ENEL",
+            "amount": 200.0,
+            "date": "2026-11-10",
+            "type": "EXPENSE",
+            "category_id": moradia_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(tx_nov["recurring_id"], rec_id);
+    assert_eq!(tx_nov["recurring_period"], "2026-11");
+
+    // 4. December forecast uses R$ 200, not R$ 150
+    let (st, dec_ov) = send_json(
+        &app,
+        Method::GET,
+        "/api/recurrences/month-overview?month=2026-12",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dec_ov["pending_expenses"], 200.0);
+
+    // 5. Backfilling September (older) at R$ 140 must NOT downgrade from 200 to 140
+    send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/recurrences/{}", rec_id),
+        Some(json!({ "start_date": "2026-09-01" })),
+    )
+    .await;
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "CONTA DE LUZ ENEL",
+            "amount": 140.0,
+            "date": "2026-09-10",
+            "type": "EXPENSE",
+            "category_id": moradia_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, dec_ov2) = send_json(
+        &app,
+        Method::GET,
+        "/api/recurrences/month-overview?month=2026-12",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dec_ov2["pending_expenses"], 200.0);
+
+    // 6. Confirming December with actual_amount = 220 updates the rule to 220
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/recurrences/{}/confirm", rec_id),
+        Some(json!({
+            "period": "2026-12",
+            "date": "2026-12-10",
+            "actual_amount": 220.0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, jan_ov) = send_json(
+        &app,
+        Method::GET,
+        "/api/recurrences/month-overview?month=2027-01",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(jan_ov["pending_expenses"], 220.0);
+
+    // 7. Manual edit via PUT to 250 is preserved (not overwritten back to 220)
+    let (st, updated_rec) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/recurrences/{}", rec_id),
+        Some(json!({ "amount": 250.0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated_rec["amount"], 250.0);
+}
