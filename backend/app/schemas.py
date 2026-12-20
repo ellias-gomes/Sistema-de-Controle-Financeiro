@@ -341,6 +341,7 @@ class RecurringItemCreate(SchemaMixin):
     auto_create_transaction: bool = False
     is_active: bool = True
     notes: Optional[str] = None
+    source_transaction_id: Optional[int] = None
 
     def __post_init__(self):
         if not self.title or not str(self.title).strip():
@@ -364,6 +365,7 @@ class RecurringItemCreate(SchemaMixin):
         self.is_variable_amount = bool(self.is_variable_amount)
         self.auto_create_transaction = bool(self.auto_create_transaction)
         self.is_active = bool(self.is_active)
+        self.source_transaction_id = _opt_int(self.source_transaction_id)
 
 
 @dataclass

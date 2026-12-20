@@ -393,6 +393,95 @@ class TestFinFlowV2Backend(unittest.TestCase):
         self.assertEqual(txs[1]["description"], "DROGASIL (02/03)")
         self.assertEqual(txs[1]["amount"], 125.01)
 
+    def test_08_convert_income_transaction_to_recurring_does_not_double_count(self):
+        sal_id = self.cat_map["Salário Mensal"]
+
+        # 1. User creates an income transaction in 2026-12
+        tx = crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Salário Empresa X",
+                amount=5000.0,
+                date="2026-12-05",
+                type="INCOME",
+                sub_type="SALARY",
+                category_id=sal_id,
+            ),
+        )
+
+        # 2. User converts that transaction to a recurring income (passing source_transaction_id, even with a renamed title)
+        rec = create_recurrence(
+            schemas.RecurringItemCreate(
+                title="Renda Principal",
+                description="Salário Empresa X",
+                amount=5000.0,
+                type="INCOME",
+                sub_type="SALARY",
+                category_id=sal_id,
+                kind="RECURRING_INCOME",
+                frequency="MONTHLY",
+                day_of_month=5,
+                start_date="2026-12-05",
+                source_transaction_id=tx.id,
+            ),
+            db=self.db,
+        )
+
+        refreshed_tx = crud.get_transaction(self.db, tx.id)
+        self.assertEqual(refreshed_tx.recurring_id, rec.id)
+        self.assertEqual(refreshed_tx.recurring_period, "2026-12")
+
+        overview = crud.get_dashboard_overview(self.db, target_month="2026-12")
+        self.assertEqual(overview.month_income, 5000.0)
+        self.assertEqual(overview.pending_recurring_income, 0.0)
+        self.assertEqual(overview.safe_to_spend, 5000.0)
+        self.assertEqual(overview.projected_month_net, 5000.0)
+
+        # 3. In the next month (2027-01), no transaction yet -> pending_recurring_income = 5000
+        overview_next = crud.get_dashboard_overview(self.db, target_month="2027-01")
+        self.assertEqual(overview_next.month_income, 0.0)
+        self.assertEqual(overview_next.pending_recurring_income, 5000.0)
+        self.assertEqual(overview_next.safe_to_spend, 5000.0)
+
+        # 4. If user manually adds a matching transaction in 2027-01, it auto-reconciles and doesn't double-count
+        tx_jan = crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="Salário Empresa X",
+                amount=5000.0,
+                date="2027-01-05",
+                type="INCOME",
+                sub_type="SALARY",
+                category_id=sal_id,
+            ),
+        )
+        self.assertEqual(tx_jan.recurring_id, rec.id)
+        self.assertEqual(tx_jan.recurring_period, "2027-01")
+        overview_next_after = crud.get_dashboard_overview(self.db, target_month="2027-01")
+        self.assertEqual(overview_next_after.month_income, 5000.0)
+        self.assertEqual(overview_next_after.pending_recurring_income, 0.0)
+        self.assertEqual(overview_next_after.safe_to_spend, 5000.0)
+
+        # 5. Legacy/unlinked transaction already in DB (recurring_id=None) also does not double-count
+        tx_feb = models.Transaction(
+            description="Salário Empresa X",
+            normalized_description="salario empresa x",
+            amount=5000.0,
+            date="2027-02-05",
+            type="INCOME",
+            sub_type="SALARY",
+            category_id=sal_id,
+            payment_method="PIX",
+            recurring_id=None,
+            recurring_period=None,
+        )
+        self.db.add(tx_feb)
+        self.db.commit()
+        overview_feb = crud.get_dashboard_overview(self.db, target_month="2027-02")
+        self.assertEqual(overview_feb.month_income, 5000.0)
+        self.assertEqual(overview_feb.pending_recurring_income, 0.0)
+        self.assertEqual(overview_feb.safe_to_spend, 5000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

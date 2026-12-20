@@ -17,6 +17,7 @@ use crate::models::{BulkDeleteReq, Transaction, TransactionCreateReq, Transactio
 use crate::routes::{parse_json, parse_json_or_default, AppState};
 use crate::serde_helpers::Patch;
 use crate::services::categorizer::{clean_bank_description, learn_or_update_rule};
+use crate::services::recurrences::find_matching_unpaid_occurrence;
 use crate::utils::{is_valid_date_format, parse_bool_query, round2, truncate_chars, utc_now_db};
 
 #[derive(Debug, Deserialize)]
@@ -336,6 +337,20 @@ async fn create_transaction(
                 }
             }
 
+            let (final_rec_id, final_rec_period) = if payload.recurring_id.is_some() {
+                (payload.recurring_id, payload.recurring_period)
+            } else if let Some((rid, rperiod)) = find_matching_unpaid_occurrence(
+                &db_tx,
+                &payload.date,
+                &desc_clean,
+                tx_amount,
+                &tx_type,
+            )? {
+                (Some(rid), Some(rperiod))
+            } else {
+                (None, None)
+            };
+
             let norm_desc = clean_bank_description(&desc_clean);
             let now = utc_now_db();
 
@@ -358,8 +373,8 @@ async fn create_transaction(
                     payload.notes,
                     cat_source,
                     payload.categorization_confidence,
-                    payload.recurring_id,
-                    payload.recurring_period,
+                    final_rec_id,
+                    final_rec_period,
                     now
                 ],
             )?;

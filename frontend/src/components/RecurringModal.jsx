@@ -338,6 +338,9 @@ export default function RecurringModal({
           auto_create_transaction: Boolean(formData.auto_create_transaction),
           is_active: Boolean(formData.is_active),
           notes: formData.notes || null,
+          ...(!editingItem && initialPrefill?.source_transaction_id
+            ? { source_transaction_id: Number(initialPrefill.source_transaction_id) }
+            : {}),
         },
         editingItem?.id
       );

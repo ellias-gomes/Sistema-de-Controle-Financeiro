@@ -1,10 +1,11 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate};
 use rusqlite::{params, Connection};
 
 use crate::db::{
-    load_category_map, map_recurring_item, map_transaction, REC_COLS, TX_COLS,
+    get_transaction_by_id, load_category_map, map_recurring_item, map_transaction, REC_COLS,
+    TX_COLS,
 };
 use crate::error::AppResult;
 use crate::models::{
@@ -264,6 +265,24 @@ pub fn get_month_occurrences(
         }
     }
 
+    // Load unlinked transactions in this month for fallback reconciliation
+    let mut unlinked_txs: Vec<Transaction> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {} FROM transactions
+             WHERE recurring_id IS NULL AND date LIKE ?1
+             ORDER BY date ASC, id ASC",
+            TX_COLS
+        ))?;
+        let rows = stmt.query_map(params![month_prefix], |r| map_transaction(r, &cat_map))?;
+        for r in rows {
+            unlinked_txs.push(r?);
+        }
+    }
+    let mut claimed_unlinked_ids: HashSet<i64> = HashSet::new();
+    let items_by_id: HashMap<i64, RecurringItemOut> =
+        items.iter().map(|it| (it.id, it.clone())).collect();
+
     // Load skips for this month
     let mut skip_by_rec_period: HashMap<(i64, String), RecurringSkip> = HashMap::new();
     {
@@ -304,6 +323,30 @@ pub fn get_month_occurrences(
             }
 
             let matched_skip = skip_by_rec_period.get(&(item.id, period.clone()));
+
+            // Fallback reconciliation against existing unlinked transactions in the same month
+            if matched_tx.is_none() && matched_skip.is_none() && !unlinked_txs.is_empty() {
+                let candidate_occ = [make_candidate_occ(item, &due_date, &period)];
+                for utx in &unlinked_txs {
+                    if claimed_unlinked_ids.contains(&utx.id) || utx.tx_type != item.rec_type {
+                        continue;
+                    }
+                    if match_statement_tx_to_recurring(
+                        &utx.date,
+                        &utx.description,
+                        utx.amount,
+                        &utx.tx_type,
+                        &candidate_occ,
+                        &items_by_id,
+                    )
+                    .is_some()
+                    {
+                        matched_tx = Some(utx.clone());
+                        claimed_unlinked_ids.insert(utx.id);
+                        break;
+                    }
+                }
+            }
 
             // Auto-create transaction when enabled and due date has arrived
             if matched_tx.is_none()
@@ -641,6 +684,296 @@ pub fn match_statement_tx_to_recurring<'a>(
     }
 
     best_occ
+}
+
+fn make_candidate_occ(
+    item: &RecurringItemOut,
+    due_date: &str,
+    period: &str,
+) -> RecurringOccurrenceOut {
+    RecurringOccurrenceOut {
+        recurring_id: item.id,
+        title: item.title.clone(),
+        description: item
+            .description
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item.title.clone()),
+        rec_type: item.rec_type.clone(),
+        sub_type: item.sub_type.clone(),
+        kind: item.kind.clone(),
+        frequency: item.frequency.clone(),
+        expected_amount: round2(item.amount),
+        actual_amount: None,
+        is_variable_amount: item.is_variable_amount,
+        payment_method: item
+            .payment_method
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "PIX".to_string()),
+        due_date: due_date.to_string(),
+        period: period.to_string(),
+        days_until_due: 0,
+        status: "UPCOMING".to_string(),
+        transaction_id: None,
+        paid_date: None,
+        skip_reason: None,
+        installment_label: None,
+        category_id: item.category_id,
+        category_name: String::new(),
+        category_color: String::new(),
+        category_icon: String::new(),
+        is_essential: false,
+        monthly_equivalent: 0.0,
+        annualized_amount: 0.0,
+        auto_create_transaction: item.auto_create_transaction,
+    }
+}
+
+pub fn find_matching_period_for_transaction(
+    item: &RecurringItemOut,
+    tx_date: &str,
+) -> Option<String> {
+    if tx_date.len() < 7 {
+        return None;
+    }
+    let tx_month = &tx_date[..7];
+    let raw_occs = generate_item_occurrences_for_month(item, tx_month);
+    if raw_occs.is_empty() {
+        return None;
+    }
+    if raw_occs.len() == 1 {
+        return Some(raw_occs[0].period.clone());
+    }
+    let Some(dt_tx) = (tx_date.len() >= 10)
+        .then(|| NaiveDate::parse_from_str(&tx_date[..10], "%Y-%m-%d").ok())
+        .flatten()
+    else {
+        return Some(raw_occs[0].period.clone());
+    };
+    raw_occs
+        .into_iter()
+        .min_by_key(|o| {
+            NaiveDate::parse_from_str(&o.due_date, "%Y-%m-%d")
+                .map(|dt_due| (dt_tx - dt_due).num_days().abs())
+                .unwrap_or(999)
+        })
+        .map(|o| o.period)
+}
+
+pub fn reconcile_unlinked_transactions_for_item(
+    conn: &Connection,
+    item: &RecurringItemOut,
+    source_transaction_id: Option<i64>,
+) -> AppResult<usize> {
+    let mut linked_count = 0usize;
+    let mut claimed_periods: HashSet<String> = HashSet::new();
+
+    if let Some(src_id) = source_transaction_id
+        && let Some(src_tx) = get_transaction_by_id(conn, src_id)?
+        && src_tx.recurring_id.is_none()
+        && src_tx.tx_type == item.rec_type
+        && let Some(period) = find_matching_period_for_transaction(item, &src_tx.date)
+    {
+        conn.execute(
+            "UPDATE transactions SET recurring_id = ?1, recurring_period = ?2 WHERE id = ?3",
+            params![item.id, period, src_tx.id],
+        )?;
+        claimed_periods.insert(period);
+        linked_count += 1;
+    }
+
+    if item.start_date.len() < 7 {
+        return Ok(linked_count);
+    }
+    let start_ym = &item.start_date[..7];
+    let start_floor = format!("{}-01", start_ym);
+    let cat_map = load_category_map(conn)?;
+
+    let mut unlinked_txs: Vec<Transaction> = Vec::new();
+    {
+        let mut sql = format!(
+            "SELECT {} FROM transactions
+             WHERE recurring_id IS NULL AND type = ?1 AND date >= ?2",
+            TX_COLS
+        );
+        let mut bind_params: Vec<rusqlite::types::Value> =
+            vec![item.rec_type.clone().into(), start_floor.into()];
+        if let Some(ref end_d) = item.end_date
+            && !end_d.is_empty()
+        {
+            bind_params.push(end_d.clone().into());
+            sql.push_str(&format!(" AND date <= ?{}", bind_params.len()));
+        }
+        sql.push_str(" ORDER BY date ASC, id ASC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_params.iter()), |r| {
+            map_transaction(r, &cat_map)
+        })?;
+        for r in rows {
+            unlinked_txs.push(r?);
+        }
+    }
+
+    if unlinked_txs.is_empty() {
+        return Ok(linked_count);
+    }
+
+    let mut txs_by_month: HashMap<String, Vec<Transaction>> = HashMap::new();
+    for utx in unlinked_txs {
+        if utx.date.len() >= 7 {
+            txs_by_month
+                .entry(utx.date[..7].to_string())
+                .or_default()
+                .push(utx);
+        }
+    }
+
+    let mut items_by_id: HashMap<i64, RecurringItemOut> = HashMap::new();
+    items_by_id.insert(item.id, item.clone());
+
+    for (ym, month_txs) in txs_by_month {
+        let raw_occs = generate_item_occurrences_for_month(item, &ym);
+        let mut unpaid_occs: Vec<RecurringOccurrenceOut> = raw_occs
+            .iter()
+            .filter(|o| !claimed_periods.contains(&o.period))
+            .map(|o| make_candidate_occ(item, &o.due_date, &o.period))
+            .collect();
+        if unpaid_occs.is_empty() {
+            continue;
+        }
+
+        for utx in &month_txs {
+            let matched_period = match_statement_tx_to_recurring(
+                &utx.date,
+                &utx.description,
+                utx.amount,
+                &utx.tx_type,
+                &unpaid_occs,
+                &items_by_id,
+            )
+            .map(|m| m.period.clone());
+
+            if let Some(period) = matched_period {
+                conn.execute(
+                    "UPDATE transactions SET recurring_id = ?1, recurring_period = ?2 WHERE id = ?3",
+                    params![item.id, period, utx.id],
+                )?;
+                claimed_periods.insert(period.clone());
+                unpaid_occs.retain(|o| o.period != period);
+                linked_count += 1;
+                if unpaid_occs.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(linked_count)
+}
+
+pub fn find_matching_unpaid_occurrence(
+    conn: &Connection,
+    tx_date: &str,
+    tx_desc: &str,
+    tx_amount: f64,
+    tx_type: &str,
+) -> AppResult<Option<(i64, String)>> {
+    if tx_date.len() < 7 {
+        return Ok(None);
+    }
+    let target_month = &tx_date[..7];
+    let cat_map = load_category_map(conn)?;
+
+    let mut items: Vec<RecurringItemOut> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {} FROM recurring_items WHERE is_active = 1 AND type = ?1",
+            REC_COLS
+        ))?;
+        let rows = stmt.query_map(params![tx_type], |r| map_recurring_item(r, &cat_map))?;
+        for r in rows {
+            items.push(r?);
+        }
+    }
+    if items.is_empty() {
+        return Ok(None);
+    }
+
+    let month_prefix = format!("{}%", target_month);
+    let mut linked_pairs: HashSet<(i64, String)> = HashSet::new();
+    let mut linked_rec_ids_in_month: HashSet<i64> = HashSet::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT recurring_id, recurring_period FROM transactions
+             WHERE recurring_id IS NOT NULL
+               AND (date LIKE ?1 OR recurring_period LIKE ?1)",
+        )?;
+        let rows = stmt.query_map(params![month_prefix], |r| {
+            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for r in rows {
+            let (rec_id_opt, period_opt) = r?;
+            if let Some(rec_id) = rec_id_opt {
+                linked_rec_ids_in_month.insert(rec_id);
+                if let Some(p) = period_opt
+                    && !p.is_empty()
+                {
+                    linked_pairs.insert((rec_id, p));
+                }
+            }
+        }
+    }
+
+    let mut skipped_pairs: HashSet<(i64, String)> = HashSet::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT recurring_id, period FROM recurring_skips WHERE period LIKE ?1",
+        )?;
+        let rows = stmt.query_map(params![month_prefix], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for r in rows {
+            skipped_pairs.insert(r?);
+        }
+    }
+
+    let mut unpaid_occs: Vec<RecurringOccurrenceOut> = Vec::new();
+    let mut items_by_id: HashMap<i64, RecurringItemOut> = HashMap::new();
+    for item in items {
+        let raw_occs = generate_item_occurrences_for_month(&item, target_month);
+        for occ in raw_occs {
+            if linked_pairs.contains(&(item.id, occ.period.clone()))
+                || skipped_pairs.contains(&(item.id, occ.period.clone()))
+            {
+                continue;
+            }
+            if (item.frequency == "MONTHLY" || item.frequency == "YEARLY")
+                && linked_rec_ids_in_month.contains(&item.id)
+            {
+                continue;
+            }
+            unpaid_occs.push(make_candidate_occ(&item, &occ.due_date, &occ.period));
+        }
+        items_by_id.insert(item.id, item);
+    }
+
+    if unpaid_occs.is_empty() {
+        return Ok(None);
+    }
+
+    let matched = match_statement_tx_to_recurring(
+        tx_date,
+        tx_desc,
+        tx_amount,
+        tx_type,
+        &unpaid_occs,
+        &items_by_id,
+    )
+    .map(|m| (m.recurring_id, m.period.clone()));
+
+    Ok(matched)
 }
 
 pub fn detect_recurring_candidates(conn: &Connection) -> AppResult<Vec<RecurringCandidate>> {

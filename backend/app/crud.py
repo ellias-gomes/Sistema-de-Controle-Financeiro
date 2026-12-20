@@ -5,7 +5,11 @@ from dateutil.relativedelta import relativedelta
 from typing import Optional, List, Dict, Any
 from . import models, schemas
 from .services.categorizer import clean_bank_description, learn_or_update_rule
-from .services.recurrences import get_recurrences_month_summary, compute_equivalent_amounts
+from .services.recurrences import (
+    get_recurrences_month_summary,
+    compute_equivalent_amounts,
+    find_matching_unpaid_occurrence,
+)
 
 
 # ==========================================
@@ -150,6 +154,19 @@ def create_transaction(db: Session, tx: schemas.TransactionCreate):
         else:
             invoice_tx.amount = remaining
 
+    recurring_id = tx.recurring_id
+    recurring_period = tx.recurring_period
+    if recurring_id is None and tx.date:
+        matched_rec = find_matching_unpaid_occurrence(
+            db,
+            tx_date=tx.date,
+            tx_desc=desc_clean,
+            tx_amount=tx_amount,
+            tx_type=tx_type,
+        )
+        if matched_rec:
+            recurring_id, recurring_period = matched_rec
+
     db_tx = models.Transaction(
         description=desc_clean,
         normalized_description=clean_bank_description(desc_clean),
@@ -163,8 +180,8 @@ def create_transaction(db: Session, tx: schemas.TransactionCreate):
         notes=tx.notes,
         categorization_source=tx.categorization_source or "MANUAL",
         categorization_confidence=tx.categorization_confidence,
-        recurring_id=tx.recurring_id,
-        recurring_period=tx.recurring_period,
+        recurring_id=recurring_id,
+        recurring_period=recurring_period,
     )
     db.add(db_tx)
     db.commit()

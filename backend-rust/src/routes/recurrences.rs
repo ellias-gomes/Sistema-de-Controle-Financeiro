@@ -21,7 +21,10 @@ use crate::models::{
 use crate::routes::{parse_json, AppState};
 use crate::serde_helpers::Patch;
 use crate::services::categorizer::clean_bank_description;
-use crate::services::recurrences::{detect_recurring_candidates, get_recurrences_month_summary};
+use crate::services::recurrences::{
+    detect_recurring_candidates, get_recurrences_month_summary,
+    reconcile_unlinked_transactions_for_item,
+};
 use crate::utils::{
     current_month_str, is_valid_date_format, parse_bool_query, round2, today_local, truncate_chars,
     utc_now_db,
@@ -202,8 +205,10 @@ async fn create_recurrence(
                 ],
             )?;
             let id = conn.last_insert_rowid();
-            get_recurring_by_id(conn, id)?
-                .ok_or_else(|| AppError::internal("Falha ao recuperar recorrência criada"))
+            let item = get_recurring_by_id(conn, id)?
+                .ok_or_else(|| AppError::internal("Falha ao recuperar recorrência criada"))?;
+            reconcile_unlinked_transactions_for_item(conn, &item, payload.source_transaction_id)?;
+            Ok(item)
         })
         .await?;
 

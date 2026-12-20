@@ -704,6 +704,8 @@ pub struct RecurringItemCreateReq {
     pub is_active: bool,
     #[serde(default)]
     pub notes: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub source_transaction_id: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]

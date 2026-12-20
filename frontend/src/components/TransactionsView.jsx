@@ -516,6 +516,7 @@ export default function TransactionsView({
                               type="button"
                               onClick={() =>
                                 onConvertToRecurring({
+                                  id: tx.id,
                                   title: tx.description,
                                   description: tx.description,
                                   amount: tx.amount,

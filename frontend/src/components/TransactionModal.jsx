@@ -465,12 +465,13 @@ export default function TransactionModal({
               <span />
             )}
 
-            {onConvertToRecurring && formData.description && (
+            {onConvertToRecurring && formData.description && !editingTx?.recurring_id && (
               <button
                 type="button"
                 onClick={() => {
                   onClose();
                   onConvertToRecurring({
+                    id: editingTx?.id || null,
                     title: formData.description,
                     description: formData.description,
                     amount: formData.amount,

@@ -1342,3 +1342,141 @@ async fn test_11_itau_xlsx_invoice_parse_and_batch_deduction() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(updated_inv["amount"], 1400.0);
 }
+
+#[tokio::test]
+async fn test_12_convert_income_transaction_to_recurring_does_not_double_count() {
+    let (app, pool) = test_app();
+    let sal_id = get_cat_id(&app, "Salário Mensal").await;
+
+    // 1. User creates an income transaction in 2026-12
+    let (st, tx) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Salário Empresa X",
+            "amount": 5000.0,
+            "date": "2026-12-05",
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tx_id = tx["id"].as_i64().unwrap();
+
+    // 2. User converts that transaction to a recurring income (passing source_transaction_id)
+    let (st, rec) = send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences/",
+        Some(json!({
+            "title": "Renda Principal",
+            "description": "Salário Empresa X",
+            "amount": 5000.0,
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id,
+            "kind": "RECURRING_INCOME",
+            "frequency": "MONTHLY",
+            "day_of_month": 5,
+            "start_date": "2026-12-05",
+            "source_transaction_id": tx_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rec_id = rec["id"].as_i64().unwrap();
+
+    let (st, refreshed_tx) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transactions/{}", tx_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(refreshed_tx["recurring_id"], rec_id);
+    assert_eq!(refreshed_tx["recurring_period"], "2026-12");
+
+    let (st, overview) = send_json(
+        &app,
+        Method::GET,
+        "/api/dashboard/overview?month=2026-12",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(overview["month_income"], 5000.0);
+    assert_eq!(overview["pending_recurring_income"], 0.0);
+    assert_eq!(overview["safe_to_spend"], 5000.0);
+    assert_eq!(overview["projected_month_net"], 5000.0);
+
+    // 3. Next month (2027-01): no transaction yet -> pending_recurring_income = 5000
+    let (st, overview_next) = send_json(
+        &app,
+        Method::GET,
+        "/api/dashboard/overview?month=2027-01",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(overview_next["month_income"], 0.0);
+    assert_eq!(overview_next["pending_recurring_income"], 5000.0);
+    assert_eq!(overview_next["safe_to_spend"], 5000.0);
+
+    // 4. Manual transaction in 2027-01 auto-reconciles and does not double-count
+    let (st, tx_jan) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "Salário Empresa X",
+            "amount": 5000.0,
+            "date": "2027-01-05",
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(tx_jan["recurring_id"], rec_id);
+    assert_eq!(tx_jan["recurring_period"], "2027-01");
+
+    let (st, overview_next_after) = send_json(
+        &app,
+        Method::GET,
+        "/api/dashboard/overview?month=2027-01",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(overview_next_after["month_income"], 5000.0);
+    assert_eq!(overview_next_after["pending_recurring_income"], 0.0);
+    assert_eq!(overview_next_after["safe_to_spend"], 5000.0);
+
+    // 5. Legacy unlinked transaction already in DB (recurring_id = NULL) does not double-count
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO transactions
+             (description, normalized_description, amount, date, type, sub_type, category_id, payment_method, recurring_id, recurring_period)
+             VALUES ('Salário Empresa X', 'salario empresa x', 5000.0, '2027-02-05', 'INCOME', 'SALARY', ?1, 'PIX', NULL, NULL)",
+            rusqlite::params![sal_id],
+        )
+        .unwrap();
+    }
+    let (st, overview_feb) = send_json(
+        &app,
+        Method::GET,
+        "/api/dashboard/overview?month=2027-02",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(overview_feb["month_income"], 5000.0);
+    assert_eq!(overview_feb["pending_recurring_income"], 0.0);
+    assert_eq!(overview_feb["safe_to_spend"], 5000.0);
+}

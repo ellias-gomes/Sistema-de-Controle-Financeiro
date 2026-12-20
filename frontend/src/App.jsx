@@ -280,6 +280,7 @@ function AppContent() {
   const handleConvertTxToRecurring = (tx) => {
     const dayNum = Number((tx.date || '').split('-')[2]) || 15;
     handleOpenNewRecurrence({
+      source_transaction_id: tx.id || null,
       title: tx.description,
       description: tx.description,
       type: tx.type,

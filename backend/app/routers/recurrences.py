@@ -15,6 +15,7 @@ from ..services.recurrences import (
     compute_equivalent_amounts,
     get_recurrences_month_summary,
     detect_recurring_candidates,
+    reconcile_unlinked_transactions_for_item,
 )
 from ..services.categorizer import clean_bank_description
 
@@ -59,6 +60,12 @@ def create_recurrence(payload: RecurringItemCreate, db: Session) -> RecurringIte
         notes=payload.notes,
     )
     db.add(item)
+    db.flush()
+    reconcile_unlinked_transactions_for_item(
+        db,
+        item,
+        source_transaction_id=getattr(payload, "source_transaction_id", None),
+    )
     db.commit()
     db.refresh(item)
     return _enrich_item_out(item)

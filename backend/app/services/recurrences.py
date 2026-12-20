@@ -185,6 +185,19 @@ def get_month_occurrences(
             tx_by_rec_period[(tx.recurring_id, tx.recurring_period)] = tx
         tx_by_rec_month.setdefault(tx.recurring_id, []).append(tx)
 
+    # Load unlinked transactions in this month for fallback reconciliation
+    unlinked_txs = (
+        db.query(Transaction)
+        .filter(
+            Transaction.recurring_id.is_(None),
+            Transaction.date.startswith(target_month),
+        )
+        .order_by(Transaction.date.asc(), Transaction.id.asc())
+        .all()
+    )
+    claimed_unlinked_ids = set()
+    items_by_id = {it.id: it for it in items}
+
     # Load skips for this month
     skips = (
         db.query(RecurringSkip)
@@ -213,6 +226,32 @@ def get_month_occurrences(
                     matched_tx = month_txs[0]
 
             matched_skip = skip_by_rec_period.get((item.id, period))
+
+            # Fallback reconciliation against existing unlinked transactions in the same month
+            if not matched_tx and not matched_skip and unlinked_txs:
+                candidate_occ = [{
+                    "recurring_id": item.id,
+                    "type": item.type,
+                    "status": "UPCOMING",
+                    "expected_amount": round(float(item.amount), 2),
+                    "is_variable_amount": bool(item.is_variable_amount),
+                    "due_date": due_date,
+                    "period": period,
+                }]
+                for utx in unlinked_txs:
+                    if utx.id in claimed_unlinked_ids or utx.type != item.type:
+                        continue
+                    if match_statement_tx_to_recurring(
+                        utx.date,
+                        utx.description,
+                        float(utx.amount),
+                        utx.type,
+                        candidate_occ,
+                        items_by_id,
+                    ):
+                        matched_tx = utx
+                        claimed_unlinked_ids.add(utx.id)
+                        break
 
             # Auto-create transaction if enabled, due date has arrived in current/past month, and not paid/skipped
             if (
@@ -446,6 +485,193 @@ def match_statement_tx_to_recurring(
             best_occ = occ
 
     return best_occ
+
+
+def find_matching_period_for_transaction(item: RecurringItem, tx_date: str) -> Optional[str]:
+    """
+    Finds the expected occurrence period of `item` in `tx_date`'s month that best matches `tx_date`.
+    """
+    if not tx_date or len(tx_date) < 7:
+        return None
+    tx_month = tx_date[:7]
+    raw_occs = generate_item_occurrences_for_month(item, tx_month)
+    if not raw_occs:
+        return None
+    if len(raw_occs) == 1:
+        return raw_occs[0]["period"]
+    try:
+        dt_tx = datetime.strptime(tx_date[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return raw_occs[0]["period"]
+    best = min(
+        raw_occs,
+        key=lambda o: abs((dt_tx - datetime.strptime(o["due_date"], "%Y-%m-%d").date()).days),
+    )
+    return best["period"]
+
+
+def reconcile_unlinked_transactions_for_item(
+    db: Session,
+    item: RecurringItem,
+    source_transaction_id: Optional[int] = None,
+) -> int:
+    """
+    Links the originating transaction (when converted from an existing transaction) and any
+    matching unlinked transactions from `item.start_date`'s month onward to `item`, preventing
+    the same income or expense from being counted twice (realized + pending recurring).
+    """
+    linked_count = 0
+    claimed_periods = set()
+
+    if source_transaction_id:
+        src_tx = db.query(Transaction).filter(Transaction.id == source_transaction_id).first()
+        if src_tx and src_tx.recurring_id is None and src_tx.type == item.type and src_tx.date:
+            period = find_matching_period_for_transaction(item, src_tx.date)
+            if period:
+                src_tx.recurring_id = item.id
+                src_tx.recurring_period = period
+                claimed_periods.add(period)
+                linked_count += 1
+
+    start_ym = (item.start_date or "")[:7]
+    if not start_ym or len(start_ym) < 7:
+        return linked_count
+
+    unlinked_query = db.query(Transaction).filter(
+        Transaction.recurring_id.is_(None),
+        Transaction.type == item.type,
+        Transaction.date >= f"{start_ym}-01",
+    )
+    if item.end_date:
+        unlinked_query = unlinked_query.filter(Transaction.date <= item.end_date)
+
+    unlinked_txs = unlinked_query.order_by(Transaction.date.asc(), Transaction.id.asc()).all()
+    if not unlinked_txs:
+        return linked_count
+
+    txs_by_month: Dict[str, List[Transaction]] = {}
+    for utx in unlinked_txs:
+        if utx.date and len(utx.date) >= 7:
+            txs_by_month.setdefault(utx.date[:7], []).append(utx)
+
+    items_by_id = {item.id: item}
+    for ym, month_txs in txs_by_month.items():
+        raw_occs = generate_item_occurrences_for_month(item, ym)
+        unpaid_occs = [
+            {
+                "recurring_id": item.id,
+                "type": item.type,
+                "status": "UPCOMING",
+                "expected_amount": round(float(item.amount), 2),
+                "is_variable_amount": bool(item.is_variable_amount),
+                "due_date": o["due_date"],
+                "period": o["period"],
+            }
+            for o in raw_occs
+            if o["period"] not in claimed_periods
+        ]
+        if not unpaid_occs:
+            continue
+        for utx in month_txs:
+            matched = match_statement_tx_to_recurring(
+                utx.date,
+                utx.description,
+                float(utx.amount),
+                utx.type,
+                unpaid_occs,
+                items_by_id,
+            )
+            if matched:
+                utx.recurring_id = item.id
+                utx.recurring_period = matched["period"]
+                claimed_periods.add(matched["period"])
+                unpaid_occs = [o for o in unpaid_occs if o["period"] != matched["period"]]
+                linked_count += 1
+                if not unpaid_occs:
+                    break
+
+    return linked_count
+
+
+def find_matching_unpaid_occurrence(
+    db: Session,
+    tx_date: str,
+    tx_desc: str,
+    tx_amount: float,
+    tx_type: str,
+) -> Optional[Tuple[int, str]]:
+    """
+    Read-only lookup to check whether a newly created manual transaction matches an unpaid
+    recurring occurrence in the same month.
+    """
+    if not tx_date or len(tx_date) < 7:
+        return None
+    target_month = tx_date[:7]
+
+    items = (
+        db.query(RecurringItem)
+        .filter(RecurringItem.is_active == True, RecurringItem.type == tx_type)
+        .all()
+    )
+    if not items:
+        return None
+
+    linked_txs = (
+        db.query(Transaction)
+        .filter(
+            Transaction.recurring_id.isnot(None),
+            (Transaction.date.startswith(target_month)) | (Transaction.recurring_period.startswith(target_month)),
+        )
+        .all()
+    )
+    linked_pairs = {
+        (t.recurring_id, t.recurring_period)
+        for t in linked_txs
+        if t.recurring_id and t.recurring_period
+    }
+    linked_rec_ids_in_month = {t.recurring_id for t in linked_txs if t.recurring_id}
+
+    skips = (
+        db.query(RecurringSkip)
+        .filter(RecurringSkip.period.startswith(target_month))
+        .all()
+    )
+    skipped_pairs = {(s.recurring_id, s.period) for s in skips}
+
+    unpaid_occs: List[Dict[str, Any]] = []
+    items_by_id: Dict[int, RecurringItem] = {}
+    for item in items:
+        items_by_id[item.id] = item
+        for occ in generate_item_occurrences_for_month(item, target_month):
+            period = occ["period"]
+            if (item.id, period) in linked_pairs or (item.id, period) in skipped_pairs:
+                continue
+            if item.frequency in ("MONTHLY", "YEARLY") and item.id in linked_rec_ids_in_month:
+                continue
+            unpaid_occs.append({
+                "recurring_id": item.id,
+                "type": item.type,
+                "status": "UPCOMING",
+                "expected_amount": round(float(item.amount), 2),
+                "is_variable_amount": bool(item.is_variable_amount),
+                "due_date": occ["due_date"],
+                "period": period,
+            })
+
+    if not unpaid_occs:
+        return None
+
+    matched = match_statement_tx_to_recurring(
+        tx_date,
+        tx_desc,
+        tx_amount,
+        tx_type,
+        unpaid_occs,
+        items_by_id,
+    )
+    if matched:
+        return matched["recurring_id"], matched["period"]
+    return None
 
 
 def detect_recurring_candidates(db: Session) -> List[Dict[str, Any]]:
