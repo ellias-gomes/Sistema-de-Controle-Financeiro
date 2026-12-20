@@ -1577,3 +1577,207 @@ async fn test_13_auto_generated_recurring_tx_replaced_by_real_ofx_without_double
     assert_eq!(arr[0]["recurring_id"], rec_id);
     assert_eq!(arr[0]["recurring_period"], "2026-11");
 }
+
+#[tokio::test]
+async fn test_14_monthly_salary_due_day_30_matches_earlier_same_month_without_source_id() {
+    let (app, _) = test_app();
+    let sal_id = get_cat_id(&app, "Salário Mensal").await;
+
+    // 1. Existing November salary paid on 13/11/2026 (17 days before day 30)
+    let (st, tx_nov) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "REMUNERACAO SALARIO",
+            "amount": 1865.76,
+            "date": "2026-11-13",
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tx_nov_id = tx_nov["id"].as_i64().unwrap();
+
+    // 2. User creates recurring salary on day 30 starting in Nov WITHOUT source_transaction_id
+    let (st, rec) = send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences/",
+        Some(json!({
+            "title": "REMUNERACAO SALARIO",
+            "description": "REMUNERACAO SALARIO",
+            "amount": 1865.76,
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id,
+            "kind": "RECURRING_INCOME",
+            "frequency": "MONTHLY",
+            "day_of_month": 30,
+            "start_date": "2026-11-01",
+            "auto_create_transaction": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rec_id = rec["id"].as_i64().unwrap();
+
+    // 3. Dashboard overview for 2026-11 must NOT auto-create a duplicate on 2026-11-30
+    let (st, ov) = send_json(
+        &app,
+        Method::GET,
+        "/api/dashboard/overview?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov["month_income"], 1865.76);
+    assert_eq!(ov["pending_recurring_income"], 0.0);
+    assert_eq!(ov["safe_to_spend"], 1865.76);
+
+    let (st, nov_txs) = send_json(
+        &app,
+        Method::GET,
+        "/api/transactions/?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = nov_txs.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], tx_nov_id);
+    assert_eq!(arr[0]["recurring_id"], rec_id);
+    assert_eq!(arr[0]["recurring_period"], "2026-11");
+}
+
+#[tokio::test]
+async fn test_15_dual_advance_day_15_and_salary_day_30_match_closest_tx_without_duplicating() {
+    let (app, _) = test_app();
+    let sal_id = get_cat_id(&app, "Salário Mensal").await;
+
+    // November has both advance (13/11) and salary (28/11) with identical description & amount
+    let (st, tx_adv_nov) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "REMUNERACAO SALARIO",
+            "amount": 1865.76,
+            "date": "2026-11-13",
+            "type": "INCOME",
+            "sub_type": "ADVANCE",
+            "category_id": sal_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tx_adv_id = tx_adv_nov["id"].as_i64().unwrap();
+
+    let (st, tx_sal_nov) = send_json(
+        &app,
+        Method::POST,
+        "/api/transactions/",
+        Some(json!({
+            "description": "REMUNERACAO SALARIO",
+            "amount": 1865.76,
+            "date": "2026-11-28",
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tx_sal_id = tx_sal_nov["id"].as_i64().unwrap();
+
+    // User already added December's advance (day 15, starting in Dec)
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences/",
+        Some(json!({
+            "title": "REMUNERACAO SALARIO",
+            "description": "REMUNERACAO SALARIO",
+            "amount": 1865.76,
+            "type": "INCOME",
+            "sub_type": "ADVANCE",
+            "category_id": sal_id,
+            "kind": "RECURRING_INCOME",
+            "frequency": "MONTHLY",
+            "day_of_month": 15,
+            "start_date": "2026-12-15",
+            "auto_create_transaction": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // User adds salary (day 30) starting from November without source_transaction_id
+    let (st, rec_sal) = send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences/",
+        Some(json!({
+            "title": "REMUNERACAO SALARIO",
+            "description": "REMUNERACAO SALARIO",
+            "amount": 1865.76,
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id,
+            "kind": "RECURRING_INCOME",
+            "frequency": "MONTHLY",
+            "day_of_month": 30,
+            "start_date": "2026-11-01",
+            "auto_create_transaction": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rec_sal_id = rec_sal["id"].as_i64().unwrap();
+
+    let (st, ov_nov) = send_json(
+        &app,
+        Method::GET,
+        "/api/dashboard/overview?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov_nov["month_income"], 3731.52);
+    assert_eq!(ov_nov["pending_recurring_income"], 0.0);
+    assert_eq!(ov_nov["safe_to_spend"], 3731.52);
+
+    let (st, nov_txs) = send_json(
+        &app,
+        Method::GET,
+        "/api/transactions/?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = nov_txs.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+
+    let (st, refreshed_adv) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transactions/{}", tx_adv_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(refreshed_adv["recurring_id"].is_null());
+
+    let (st, refreshed_sal) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transactions/{}", tx_sal_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(refreshed_sal["recurring_id"], rec_sal_id);
+    assert_eq!(refreshed_sal["recurring_period"], "2026-11");
+}

@@ -216,7 +216,6 @@ def get_month_occurrences(
         .all()
     )
     claimed_unlinked_ids = set()
-    items_by_id = {it.id: it for it in items}
 
     # Load skips for this month
     skips = (
@@ -256,7 +255,7 @@ def get_month_occurrences(
                 and (matched_tx is None or is_auto_generated_recurring_tx(matched_tx))
             )
             if can_reconcile_unlinked:
-                candidate_occ = [{
+                candidate_occ = {
                     "recurring_id": item.id,
                     "type": item.type,
                     "frequency": item.frequency,
@@ -265,28 +264,25 @@ def get_month_occurrences(
                     "is_variable_amount": bool(item.is_variable_amount),
                     "due_date": due_date,
                     "period": period,
-                }]
-                for utx in unlinked_txs:
-                    if utx.id in claimed_unlinked_ids or utx.type != item.type:
-                        continue
-                    if match_statement_tx_to_recurring(
-                        utx.date,
-                        utx.description,
-                        float(utx.amount),
-                        utx.type,
-                        candidate_occ,
-                        items_by_id,
-                    ):
-                        if allow_auto_create:
-                            if matched_tx is not None and is_auto_generated_recurring_tx(matched_tx):
-                                db.delete(matched_tx)
-                            utx.recurring_id = item.id
-                            utx.recurring_period = period
-                            db.flush()
-                            auto_created_any = True
-                        matched_tx = utx
-                        claimed_unlinked_ids.add(utx.id)
-                        break
+                }
+                same_type_items = [it for it in items if it.type == item.type]
+                best_utx = _pick_best_unlinked_tx(
+                    candidate_occ,
+                    item,
+                    unlinked_txs,
+                    claimed_unlinked_ids,
+                    same_type_items,
+                )
+                if best_utx is not None:
+                    if allow_auto_create:
+                        if matched_tx is not None and is_auto_generated_recurring_tx(matched_tx):
+                            db.delete(matched_tx)
+                        best_utx.recurring_id = item.id
+                        best_utx.recurring_period = period
+                        db.flush()
+                        auto_created_any = True
+                    matched_tx = best_utx
+                    claimed_unlinked_ids.add(best_utx.id)
 
             # Auto-create transaction if enabled, due date has arrived in current/past month, and not paid/skipped
             if (
@@ -443,6 +439,173 @@ def get_recurrences_month_summary(db: Session, target_month: str) -> Dict[str, A
     }
 
 
+def score_statement_tx_for_occurrence(
+    tx_date: str,
+    tx_desc: str,
+    tx_amount: float,
+    tx_type: str,
+    occ: Dict[str, Any],
+    item: RecurringItem,
+) -> Optional[Tuple[float, int]]:
+    """
+    Scores how well a transaction matches an expected occurrence.
+    Returns `(total_score, days_diff)` if eligible, or `None` otherwise.
+    """
+    if occ["type"] != tx_type or occ["status"] in ("PAID", "SKIPPED"):
+        return None
+    if not tx_date or len(tx_date) < 10:
+        return None
+
+    try:
+        dt_tx = datetime.strptime(tx_date[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+    clean_tx = clean_bank_description(tx_desc)
+    norm_tx = normalize_text(tx_desc)
+
+    # 1. Amount check
+    expected_amt = occ["expected_amount"]
+    if expected_amt <= 0:
+        return None
+    amt_diff_ratio = abs(tx_amount - expected_amt) / max(tx_amount, expected_amt)
+    max_tolerance = 0.35 if occ["is_variable_amount"] else 0.08
+    if amt_diff_ratio > max_tolerance and abs(tx_amount - expected_amt) > 2.50:
+        return None
+
+    # 2. Date proximity check
+    dt_due = None
+    try:
+        dt_due = datetime.strptime(occ["due_date"], "%Y-%m-%d").date()
+        days_diff = abs((dt_tx - dt_due).days)
+    except ValueError:
+        days_diff = 99
+
+    is_monthly_occ = (occ.get("frequency") or item.frequency or "MONTHLY").upper() == "MONTHLY"
+    same_calendar_month = bool(
+        dt_due is not None and dt_tx.year == dt_due.year and dt_tx.month == dt_due.month
+    )
+    if days_diff > 10 and not (is_monthly_occ and same_calendar_month):
+        return None
+
+    # 3. Text & keyword similarity check
+    candidate_texts = [item.title, item.description or ""]
+    if item.match_keywords:
+        candidate_texts.extend([k.strip() for k in item.match_keywords.split(",") if k.strip()])
+
+    text_sim = 0.0
+    for cand in candidate_texts:
+        if not cand:
+            continue
+        cand_clean = clean_bank_description(cand)
+        cand_norm = normalize_text(cand)
+        if cand_norm and cand_norm in norm_tx:
+            text_sim = max(text_sim, 0.90)
+        elif cand_clean:
+            text_sim = max(text_sim, compute_similarity(clean_tx, cand_clean, tx_amount, expected_amt))
+
+    # For same-month monthly matches with >10 days offset (e.g. due day 30, paid day 13),
+    # require strong text match and exact/near-exact amount to avoid false positives.
+    if days_diff > 10 and (text_sim < 0.85 or amt_diff_ratio > 0.01):
+        return None
+
+    # Combine text similarity + date proximity + exact amount bonus
+    date_bonus = 0.12 if days_diff <= 2 else (0.06 if days_diff <= 5 else 0.0)
+    amt_bonus = 0.12 if amt_diff_ratio <= 0.01 else 0.04
+    total_score = text_sim + date_bonus + amt_bonus
+
+    if text_sim >= 0.45 and total_score >= 0.65:
+        return (total_score, days_diff)
+    return None
+
+
+def _has_closer_active_monthly_item(
+    utx: Transaction,
+    target_item: RecurringItem,
+    target_days_diff: int,
+    active_same_type_items: List[RecurringItem],
+) -> bool:
+    """
+    Prevents a monthly item (e.g. day-30 salary) from stealing an unlinked transaction
+    more than 10 days away (e.g. day-13 advance) when another active monthly item of the
+    same type (e.g. day-15 advance, even if starting in a later month) is closer and matches.
+    """
+    if target_days_diff <= 10 or not utx.date or len(utx.date) < 10:
+        return False
+    try:
+        dt_tx = datetime.strptime(utx.date[:10], "%Y-%m-%d").date()
+        last_day = calendar.monthrange(dt_tx.year, dt_tx.month)[1]
+    except ValueError:
+        return False
+
+    for other in active_same_type_items:
+        if other.id == target_item.id or not other.is_active:
+            continue
+        if (other.frequency or "MONTHLY").upper() != "MONTHLY":
+            continue
+        default_day = 15
+        if other.start_date and len(other.start_date) >= 10:
+            try:
+                default_day = int(other.start_date[8:10])
+            except ValueError:
+                default_day = 15
+        other_day = max(1, min(int(other.day_of_month or default_day), last_day))
+        other_due = f"{dt_tx.year:04d}-{dt_tx.month:02d}-{other_day:02d}"
+        other_occ = {
+            "recurring_id": other.id,
+            "type": other.type,
+            "frequency": other.frequency,
+            "status": "UPCOMING",
+            "expected_amount": round(float(other.amount), 2),
+            "is_variable_amount": bool(other.is_variable_amount),
+            "due_date": other_due,
+            "period": utx.date[:7],
+        }
+        other_score = score_statement_tx_for_occurrence(
+            utx.date,
+            utx.description,
+            float(utx.amount),
+            utx.type,
+            other_occ,
+            other,
+        )
+        if other_score is not None and other_score[1] < target_days_diff:
+            return True
+    return False
+
+
+def _pick_best_unlinked_tx(
+    occ: Dict[str, Any],
+    item: RecurringItem,
+    candidate_txs: List[Transaction],
+    claimed_tx_ids: set,
+    active_same_type_items: List[RecurringItem],
+) -> Optional[Transaction]:
+    best_tx: Optional[Transaction] = None
+    best_key: Optional[Tuple[float, int]] = None
+    for utx in candidate_txs:
+        if utx.id in claimed_tx_ids or utx.type != item.type:
+            continue
+        res = score_statement_tx_for_occurrence(
+            utx.date,
+            utx.description,
+            float(utx.amount),
+            utx.type,
+            occ,
+            item,
+        )
+        if res is None:
+            continue
+        score, days_diff = res
+        if _has_closer_active_monthly_item(utx, item, days_diff, active_same_type_items):
+            continue
+        key = (score, -days_diff)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_tx = utx
+    return best_tx
+
+
 def match_statement_tx_to_recurring(
     tx_date: str,
     tx_desc: str,
@@ -455,75 +618,27 @@ def match_statement_tx_to_recurring(
     Checks if a parsed bank statement transaction matches an expected unpaid recurring occurrence.
     Prevents duplicate budgeting when importing statements.
     """
-    clean_tx = clean_bank_description(tx_desc)
-    norm_tx = normalize_text(tx_desc)
-    if not tx_date or len(tx_date) < 10:
-        return None
-
-    try:
-        dt_tx = datetime.strptime(tx_date[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return None
-
     best_occ = None
-    best_score = 0.0
+    best_key: Optional[Tuple[float, int]] = None
 
     for occ in unpaid_occurrences:
-        if occ["type"] != tx_type or occ["status"] in ("PAID", "SKIPPED"):
-            continue
-
         item = recurring_items_by_id.get(occ["recurring_id"])
         if not item:
             continue
-
-        # 1. Amount check
-        expected_amt = occ["expected_amount"]
-        if expected_amt <= 0:
+        res = score_statement_tx_for_occurrence(
+            tx_date,
+            tx_desc,
+            tx_amount,
+            tx_type,
+            occ,
+            item,
+        )
+        if res is None:
             continue
-        amt_diff_ratio = abs(tx_amount - expected_amt) / max(tx_amount, expected_amt)
-        max_tolerance = 0.35 if occ["is_variable_amount"] else 0.08
-        if amt_diff_ratio > max_tolerance and abs(tx_amount - expected_amt) > 2.50:
-            continue
-
-        # 2. Date proximity check
-        try:
-            dt_due = datetime.strptime(occ["due_date"], "%Y-%m-%d").date()
-            days_diff = abs((dt_tx - dt_due).days)
-        except ValueError:
-            days_diff = 99
-
-        is_monthly_occ = (occ.get("frequency") or item.frequency or "MONTHLY").upper() == "MONTHLY"
-        max_days_diff = 15 if is_monthly_occ else 10
-        if days_diff > max_days_diff:
-            continue
-
-        # 3. Text & keyword similarity check
-        candidate_texts = [item.title, item.description or ""]
-        if item.match_keywords:
-            candidate_texts.extend([k.strip() for k in item.match_keywords.split(",") if k.strip()])
-
-        text_sim = 0.0
-        for cand in candidate_texts:
-            if not cand:
-                continue
-            cand_clean = clean_bank_description(cand)
-            cand_norm = normalize_text(cand)
-            if cand_norm and cand_norm in norm_tx:
-                text_sim = max(text_sim, 0.90)
-            elif cand_clean:
-                text_sim = max(text_sim, compute_similarity(clean_tx, cand_clean, tx_amount, expected_amt))
-
-        # For extended monthly window (11-15 days), require strong text match and exact amount
-        if days_diff > 10 and (text_sim < 0.85 or amt_diff_ratio > 0.01):
-            continue
-
-        # Combine text similarity + date proximity + exact amount bonus
-        date_bonus = 0.12 if days_diff <= 2 else (0.06 if days_diff <= 5 else 0.0)
-        amt_bonus = 0.12 if amt_diff_ratio <= 0.01 else 0.04
-        total_score = text_sim + date_bonus + amt_bonus
-
-        if text_sim >= 0.45 and total_score >= 0.65 and total_score > best_score:
-            best_score = total_score
+        score, days_diff = res
+        key = (score, -days_diff)
+        if best_key is None or key > best_key:
+            best_key = key
             best_occ = occ
 
     return best_occ
@@ -667,7 +782,12 @@ def reconcile_unlinked_transactions_for_item(
         if utx.date and len(utx.date) >= 7:
             txs_by_month.setdefault(utx.date[:7], []).append(utx)
 
-    items_by_id = {item.id: item}
+    active_same_type_items = (
+        db.query(RecurringItem)
+        .filter(RecurringItem.is_active == True, RecurringItem.type == item.type)
+        .all()
+    )
+    claimed_tx_ids = set()
     for ym, month_txs in txs_by_month.items():
         raw_occs = generate_item_occurrences_for_month(item, ym)
         unpaid_occs = [
@@ -686,24 +806,24 @@ def reconcile_unlinked_transactions_for_item(
         ]
         if not unpaid_occs:
             continue
-        for utx in month_txs:
-            matched = match_statement_tx_to_recurring(
-                utx.date,
-                utx.description,
-                float(utx.amount),
-                utx.type,
-                unpaid_occs,
-                items_by_id,
+        # For each unpaid occurrence, pick the BEST-scoring matching transaction (closest to due_date)
+        for occ in unpaid_occs:
+            best_utx = _pick_best_unlinked_tx(
+                occ,
+                item,
+                month_txs,
+                claimed_tx_ids,
+                active_same_type_items,
             )
-            if matched:
-                remove_auto_generated_placeholder_for_period(db, item.id, matched["period"], exclude_tx_id=utx.id)
-                utx.recurring_id = item.id
-                utx.recurring_period = matched["period"]
-                claimed_periods.add(matched["period"])
-                unpaid_occs = [o for o in unpaid_occs if o["period"] != matched["period"]]
+            if best_utx is not None:
+                remove_auto_generated_placeholder_for_period(
+                    db, item.id, occ["period"], exclude_tx_id=best_utx.id
+                )
+                best_utx.recurring_id = item.id
+                best_utx.recurring_period = occ["period"]
+                claimed_periods.add(occ["period"])
+                claimed_tx_ids.add(best_utx.id)
                 linked_count += 1
-                if not unpaid_occs:
-                    break
 
     return linked_count
 

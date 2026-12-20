@@ -313,8 +313,6 @@ pub fn get_month_occurrences_with_options(
         }
     }
     let mut claimed_unlinked_ids: HashSet<i64> = HashSet::new();
-    let items_by_id: HashMap<i64, RecurringItemOut> =
-        items.iter().map(|it| (it.id, it.clone())).collect();
 
     // Load skips for this month
     let mut skip_by_rec_period: HashMap<(i64, String), RecurringSkip> = HashMap::new();
@@ -368,42 +366,33 @@ pub fn get_month_occurrences_with_options(
                 };
 
             if can_reconcile_unlinked {
-                let candidate_occ = [make_candidate_occ(item, &due_date, &period)];
-                for utx in &unlinked_txs {
-                    if claimed_unlinked_ids.contains(&utx.id) || utx.tx_type != item.rec_type {
-                        continue;
-                    }
-                    if match_statement_tx_to_recurring(
-                        &utx.date,
-                        &utx.description,
-                        utx.amount,
-                        &utx.tx_type,
-                        &candidate_occ,
-                        &items_by_id,
-                    )
-                    .is_some()
-                    {
-                        if allow_auto_create {
-                            if let Some(ref existing) = matched_tx
-                                && is_auto_generated_recurring_tx(existing)
-                            {
-                                conn.execute(
-                                    "DELETE FROM transactions WHERE id = ?1",
-                                    params![existing.id],
-                                )?;
-                            }
+                let candidate_occ = make_candidate_occ(item, &due_date, &period);
+                if let Some(best_utx) = pick_best_unlinked_tx(
+                    &candidate_occ,
+                    item,
+                    &unlinked_txs,
+                    &claimed_unlinked_ids,
+                    &items,
+                ) {
+                    if allow_auto_create {
+                        if let Some(ref existing) = matched_tx
+                            && is_auto_generated_recurring_tx(existing)
+                        {
                             conn.execute(
-                                "UPDATE transactions SET recurring_id = ?1, recurring_period = ?2 WHERE id = ?3",
-                                params![item.id, period, utx.id],
+                                "DELETE FROM transactions WHERE id = ?1",
+                                params![existing.id],
                             )?;
                         }
-                        let mut linked_utx = utx.clone();
-                        linked_utx.recurring_id = Some(item.id);
-                        linked_utx.recurring_period = Some(period.clone());
-                        matched_tx = Some(linked_utx);
-                        claimed_unlinked_ids.insert(utx.id);
-                        break;
+                        conn.execute(
+                            "UPDATE transactions SET recurring_id = ?1, recurring_period = ?2 WHERE id = ?3",
+                            params![item.id, period, best_utx.id],
+                        )?;
                     }
+                    let mut linked_utx = best_utx.clone();
+                    linked_utx.recurring_id = Some(item.id);
+                    linked_utx.recurring_period = Some(period.clone());
+                    matched_tx = Some(linked_utx);
+                    claimed_unlinked_ids.insert(best_utx.id);
                 }
             }
 
@@ -647,6 +636,205 @@ pub fn get_recurrences_month_summary(
     })
 }
 
+fn score_statement_tx_for_occurrence(
+    tx_date: &str,
+    tx_desc: &str,
+    tx_amount: f64,
+    tx_type: &str,
+    occ: &RecurringOccurrenceOut,
+    item: &RecurringItemOut,
+) -> Option<(f64, i64)> {
+    if occ.rec_type != tx_type || occ.status == "PAID" || occ.status == "SKIPPED" {
+        return None;
+    }
+    if tx_date.len() < 10 {
+        return None;
+    }
+    let dt_tx = NaiveDate::parse_from_str(&tx_date[..10], "%Y-%m-%d").ok()?;
+    let clean_tx = clean_bank_description(tx_desc);
+    let norm_tx = normalize_text(tx_desc);
+
+    let expected_amt = occ.expected_amount;
+    if expected_amt <= 0.0 {
+        return None;
+    }
+
+    let amt_diff_ratio = (tx_amount - expected_amt).abs() / tx_amount.max(expected_amt);
+    let max_tolerance = if occ.is_variable_amount { 0.35 } else { 0.08 };
+    if amt_diff_ratio > max_tolerance && (tx_amount - expected_amt).abs() > 2.50 {
+        return None;
+    }
+
+    let dt_due_opt = NaiveDate::parse_from_str(&occ.due_date, "%Y-%m-%d").ok();
+    let days_diff = dt_due_opt
+        .map(|dt_due| (dt_tx - dt_due).num_days().abs())
+        .unwrap_or(99);
+    let same_calendar_month = dt_due_opt
+        .is_some_and(|dt_due| dt_tx.year() == dt_due.year() && dt_tx.month() == dt_due.month());
+    let is_monthly_occ = if !occ.frequency.is_empty() {
+        occ.frequency.eq_ignore_ascii_case("MONTHLY")
+    } else {
+        item.frequency.eq_ignore_ascii_case("MONTHLY")
+    };
+    if days_diff > 10 && !(is_monthly_occ && same_calendar_month) {
+        return None;
+    }
+
+    let mut candidate_texts: Vec<&str> = vec![&item.title];
+    if let Some(ref d) = item.description
+        && !d.is_empty()
+    {
+        candidate_texts.push(d);
+    }
+    if let Some(ref kw) = item.match_keywords {
+        for part in kw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                candidate_texts.push(trimmed);
+            }
+        }
+    }
+
+    let mut text_sim = 0.0f64;
+    for cand in candidate_texts {
+        if cand.is_empty() {
+            continue;
+        }
+        let cand_norm = normalize_text(cand);
+        if !cand_norm.is_empty() && norm_tx.contains(&cand_norm) {
+            text_sim = text_sim.max(0.90);
+        } else {
+            let cand_clean = clean_bank_description(cand);
+            if !cand_clean.is_empty() {
+                text_sim = text_sim.max(compute_similarity(
+                    &clean_tx,
+                    &cand_clean,
+                    Some(tx_amount),
+                    Some(expected_amt),
+                ));
+            }
+        }
+    }
+
+    // For same-month monthly matches with >10 days offset (e.g. due day 30, paid day 13),
+    // require strong text match and exact/near-exact amount to avoid false positives.
+    if days_diff > 10 && (text_sim < 0.85 || amt_diff_ratio > 0.01) {
+        return None;
+    }
+
+    let date_bonus = if days_diff <= 2 {
+        0.12
+    } else if days_diff <= 5 {
+        0.06
+    } else {
+        0.0
+    };
+    let amt_bonus = if amt_diff_ratio <= 0.01 { 0.12 } else { 0.04 };
+    let total_score = text_sim + date_bonus + amt_bonus;
+
+    if text_sim >= 0.45 && total_score >= 0.65 {
+        Some((total_score, days_diff))
+    } else {
+        None
+    }
+}
+
+/// Prevents a monthly item (e.g. day-30 salary) from stealing an unlinked transaction
+/// more than 10 days away (e.g. day-13 advance) when another active monthly item of the
+/// same type (e.g. day-15 advance, even if starting in a later month) is closer and matches.
+fn has_closer_active_monthly_item(
+    utx: &Transaction,
+    target_item: &RecurringItemOut,
+    target_days_diff: i64,
+    active_items: &[RecurringItemOut],
+) -> bool {
+    if target_days_diff <= 10 || utx.date.len() < 10 {
+        return false;
+    }
+    let Some(dt_tx) = NaiveDate::parse_from_str(&utx.date[..10], "%Y-%m-%d").ok() else {
+        return false;
+    };
+    let last_day = last_day_of_month(dt_tx.year(), dt_tx.month()) as i64;
+    let ym = &utx.date[..7];
+
+    for other in active_items {
+        if other.id == target_item.id
+            || !other.is_active
+            || other.rec_type != target_item.rec_type
+            || !other.frequency.eq_ignore_ascii_case("MONTHLY")
+        {
+            continue;
+        }
+        let default_day: i64 = if other.start_date.len() >= 10 {
+            other.start_date[8..10].parse::<i64>().unwrap_or(15)
+        } else {
+            15
+        };
+        let other_day = other
+            .day_of_month
+            .filter(|d| *d > 0)
+            .unwrap_or(default_day)
+            .clamp(1, last_day);
+        let other_due = format!("{:04}-{:02}-{:02}", dt_tx.year(), dt_tx.month(), other_day);
+        let other_occ = make_candidate_occ(other, &other_due, ym);
+        if let Some((_, other_days_diff)) = score_statement_tx_for_occurrence(
+            &utx.date,
+            &utx.description,
+            utx.amount,
+            &utx.tx_type,
+            &other_occ,
+            other,
+        ) && other_days_diff < target_days_diff
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn pick_best_unlinked_tx<'a>(
+    occ: &RecurringOccurrenceOut,
+    item: &RecurringItemOut,
+    candidate_txs: &'a [Transaction],
+    claimed_tx_ids: &HashSet<i64>,
+    active_items: &[RecurringItemOut],
+) -> Option<&'a Transaction> {
+    let mut best_tx: Option<&'a Transaction> = None;
+    let mut best_key: Option<(f64, i64)> = None;
+
+    for utx in candidate_txs {
+        if claimed_tx_ids.contains(&utx.id) || utx.tx_type != item.rec_type {
+            continue;
+        }
+        let Some((score, days_diff)) = score_statement_tx_for_occurrence(
+            &utx.date,
+            &utx.description,
+            utx.amount,
+            &utx.tx_type,
+            occ,
+            item,
+        ) else {
+            continue;
+        };
+        if has_closer_active_monthly_item(utx, item, days_diff, active_items) {
+            continue;
+        }
+        let key = (score, -days_diff);
+        let is_better = match best_key {
+            None => true,
+            Some((b_score, b_neg_days)) => {
+                score > b_score || ((score - b_score).abs() < 1e-9 && -days_diff > b_neg_days)
+            }
+        };
+        if is_better {
+            best_key = Some(key);
+            best_tx = Some(utx);
+        }
+    }
+
+    best_tx
+}
+
 pub fn match_statement_tx_to_recurring<'a>(
     tx_date: &str,
     tx_desc: &str,
@@ -655,101 +843,31 @@ pub fn match_statement_tx_to_recurring<'a>(
     unpaid_occurrences: &'a [RecurringOccurrenceOut],
     recurring_items_by_id: &HashMap<i64, RecurringItemOut>,
 ) -> Option<&'a RecurringOccurrenceOut> {
-    if tx_date.len() < 10 {
-        return None;
-    }
-    let dt_tx = NaiveDate::parse_from_str(&tx_date[..10], "%Y-%m-%d").ok()?;
-    let clean_tx = clean_bank_description(tx_desc);
-    let norm_tx = normalize_text(tx_desc);
-
     let mut best_occ: Option<&'a RecurringOccurrenceOut> = None;
-    let mut best_score = 0.0f64;
+    let mut best_key: Option<(f64, i64)> = None;
 
     for occ in unpaid_occurrences {
-        if occ.rec_type != tx_type || occ.status == "PAID" || occ.status == "SKIPPED" {
-            continue;
-        }
         let Some(item) = recurring_items_by_id.get(&occ.recurring_id) else {
             continue;
         };
-
-        let expected_amt = occ.expected_amount;
-        if expected_amt <= 0.0 {
+        let Some((score, days_diff)) = score_statement_tx_for_occurrence(
+            tx_date,
+            tx_desc,
+            tx_amount,
+            tx_type,
+            occ,
+            item,
+        ) else {
             continue;
-        }
-
-        let amt_diff_ratio = (tx_amount - expected_amt).abs() / tx_amount.max(expected_amt);
-        let max_tolerance = if occ.is_variable_amount { 0.35 } else { 0.08 };
-        if amt_diff_ratio > max_tolerance && (tx_amount - expected_amt).abs() > 2.50 {
-            continue;
-        }
-
-        let days_diff = NaiveDate::parse_from_str(&occ.due_date, "%Y-%m-%d")
-            .map(|dt_due| (dt_tx - dt_due).num_days().abs())
-            .unwrap_or(99);
-        let is_monthly_occ = if !occ.frequency.is_empty() {
-            occ.frequency.eq_ignore_ascii_case("MONTHLY")
-        } else {
-            item.frequency.eq_ignore_ascii_case("MONTHLY")
         };
-        let max_days_diff = if is_monthly_occ { 15 } else { 10 };
-        if days_diff > max_days_diff {
-            continue;
-        }
-
-        let mut candidate_texts: Vec<&str> = vec![&item.title];
-        if let Some(ref d) = item.description
-            && !d.is_empty()
-        {
-            candidate_texts.push(d);
-        }
-        if let Some(ref kw) = item.match_keywords {
-            for part in kw.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    candidate_texts.push(trimmed);
-                }
+        let is_better = match best_key {
+            None => true,
+            Some((b_score, b_neg_days)) => {
+                score > b_score || ((score - b_score).abs() < 1e-9 && -days_diff > b_neg_days)
             }
-        }
-
-        let mut text_sim = 0.0f64;
-        for cand in candidate_texts {
-            if cand.is_empty() {
-                continue;
-            }
-            let cand_norm = normalize_text(cand);
-            if !cand_norm.is_empty() && norm_tx.contains(&cand_norm) {
-                text_sim = text_sim.max(0.90);
-            } else {
-                let cand_clean = clean_bank_description(cand);
-                if !cand_clean.is_empty() {
-                    text_sim = text_sim.max(compute_similarity(
-                        &clean_tx,
-                        &cand_clean,
-                        Some(tx_amount),
-                        Some(expected_amt),
-                    ));
-                }
-            }
-        }
-
-        // For extended monthly window (11-15 days), require strong text match and exact amount
-        if days_diff > 10 && (text_sim < 0.85 || amt_diff_ratio > 0.01) {
-            continue;
-        }
-
-        let date_bonus = if days_diff <= 2 {
-            0.12
-        } else if days_diff <= 5 {
-            0.06
-        } else {
-            0.0
         };
-        let amt_bonus = if amt_diff_ratio <= 0.01 { 0.12 } else { 0.04 };
-        let total_score = text_sim + date_bonus + amt_bonus;
-
-        if text_sim >= 0.45 && total_score >= 0.65 && total_score > best_score {
-            best_score = total_score;
+        if is_better {
+            best_key = Some((score, -days_diff));
             best_occ = Some(occ);
         }
     }
@@ -1005,12 +1123,22 @@ pub fn reconcile_unlinked_transactions_for_item(
         }
     }
 
-    let mut items_by_id: HashMap<i64, RecurringItemOut> = HashMap::new();
-    items_by_id.insert(item.id, item.clone());
+    let mut active_same_type_items: Vec<RecurringItemOut> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {} FROM recurring_items WHERE is_active = 1 AND type = ?1",
+            REC_COLS
+        ))?;
+        let rows = stmt.query_map(params![item.rec_type], |r| map_recurring_item(r, &cat_map))?;
+        for r in rows {
+            active_same_type_items.push(r?);
+        }
+    }
 
+    let mut claimed_tx_ids: HashSet<i64> = HashSet::new();
     for (ym, month_txs) in txs_by_month {
         let raw_occs = generate_item_occurrences_for_month(item, &ym);
-        let mut unpaid_occs: Vec<RecurringOccurrenceOut> = raw_occs
+        let unpaid_occs: Vec<RecurringOccurrenceOut> = raw_occs
             .iter()
             .filter(|o| !claimed_periods.contains(&o.period))
             .map(|o| make_candidate_occ(item, &o.due_date, &o.period))
@@ -1019,34 +1147,28 @@ pub fn reconcile_unlinked_transactions_for_item(
             continue;
         }
 
-        for utx in &month_txs {
-            let matched_period = match_statement_tx_to_recurring(
-                &utx.date,
-                &utx.description,
-                utx.amount,
-                &utx.tx_type,
-                &unpaid_occs,
-                &items_by_id,
-            )
-            .map(|m| m.period.clone());
-
-            if let Some(period) = matched_period {
+        // For each unpaid occurrence, pick the BEST-scoring matching transaction (closest to due_date)
+        for occ in &unpaid_occs {
+            if let Some(best_utx) = pick_best_unlinked_tx(
+                occ,
+                item,
+                &month_txs,
+                &claimed_tx_ids,
+                &active_same_type_items,
+            ) {
                 remove_auto_generated_placeholder_for_period(
                     conn,
                     item.id,
-                    &period,
-                    Some(utx.id),
+                    &occ.period,
+                    Some(best_utx.id),
                 )?;
                 conn.execute(
                     "UPDATE transactions SET recurring_id = ?1, recurring_period = ?2 WHERE id = ?3",
-                    params![item.id, period, utx.id],
+                    params![item.id, occ.period, best_utx.id],
                 )?;
-                claimed_periods.insert(period.clone());
-                unpaid_occs.retain(|o| o.period != period);
+                claimed_periods.insert(occ.period.clone());
+                claimed_tx_ids.insert(best_utx.id);
                 linked_count += 1;
-                if unpaid_occs.is_empty() {
-                    break;
-                }
             }
         }
     }

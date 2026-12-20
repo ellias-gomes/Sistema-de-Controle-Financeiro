@@ -547,6 +547,128 @@ class TestFinFlowV2Backend(unittest.TestCase):
         self.assertEqual(nov_txs[0].recurring_id, rec.id)
         self.assertEqual(nov_txs[0].recurring_period, "2026-11")
 
+    def test_10_monthly_salary_due_day_30_matches_earlier_same_month_without_source_id(self):
+        sal_id = self.cat_map["Salário Mensal"]
+
+        # Existing November salary paid on 13/11/2026 (17 days before day 30)
+        tx_nov = crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="REMUNERACAO SALARIO",
+                amount=1865.76,
+                date="2026-11-13",
+                type="INCOME",
+                sub_type="SALARY",
+                category_id=sal_id,
+            ),
+        )
+
+        # User adds recurring income for day 30 starting in Nov WITHOUT source_transaction_id
+        rec = create_recurrence(
+            schemas.RecurringItemCreate(
+                title="REMUNERACAO SALARIO",
+                description="REMUNERACAO SALARIO",
+                amount=1865.76,
+                type="INCOME",
+                sub_type="SALARY",
+                category_id=sal_id,
+                kind="RECURRING_INCOME",
+                frequency="MONTHLY",
+                day_of_month=30,
+                start_date="2026-11-01",
+                auto_create_transaction=True,
+                source_transaction_id=None,
+            ),
+            db=self.db,
+        )
+
+        ov = crud.get_dashboard_overview(self.db, target_month="2026-11")
+        self.assertEqual(ov.month_income, 1865.76)
+        self.assertEqual(ov.pending_recurring_income, 0.0)
+        self.assertEqual(ov.safe_to_spend, 1865.76)
+
+        nov_txs = crud.get_transactions(self.db, month="2026-11")
+        self.assertEqual(len(nov_txs), 1)
+        self.assertEqual(nov_txs[0].id, tx_nov.id)
+        self.assertEqual(nov_txs[0].recurring_id, rec.id)
+        self.assertEqual(nov_txs[0].recurring_period, "2026-11")
+
+    def test_11_dual_advance_day_15_and_salary_day_30_match_closest_tx_without_duplicating(self):
+        sal_id = self.cat_map["Salário Mensal"]
+
+        # November has both advance (13/11) and salary (28/11) with identical description & amount
+        tx_adv_nov = crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="REMUNERACAO SALARIO",
+                amount=1865.76,
+                date="2026-11-13",
+                type="INCOME",
+                sub_type="ADVANCE",
+                category_id=sal_id,
+            ),
+        )
+        tx_sal_nov = crud.create_transaction(
+            self.db,
+            schemas.TransactionCreate(
+                description="REMUNERACAO SALARIO",
+                amount=1865.76,
+                date="2026-11-28",
+                type="INCOME",
+                sub_type="SALARY",
+                category_id=sal_id,
+            ),
+        )
+
+        # User already added December's advance (day 15, starting in Dec)
+        create_recurrence(
+            schemas.RecurringItemCreate(
+                title="REMUNERACAO SALARIO",
+                description="REMUNERACAO SALARIO",
+                amount=1865.76,
+                type="INCOME",
+                sub_type="ADVANCE",
+                category_id=sal_id,
+                kind="RECURRING_INCOME",
+                frequency="MONTHLY",
+                day_of_month=15,
+                start_date="2026-12-15",
+                auto_create_transaction=True,
+            ),
+            db=self.db,
+        )
+
+        # User adds salary (day 30) starting from November without source_transaction_id
+        rec_sal = create_recurrence(
+            schemas.RecurringItemCreate(
+                title="REMUNERACAO SALARIO",
+                description="REMUNERACAO SALARIO",
+                amount=1865.76,
+                type="INCOME",
+                sub_type="SALARY",
+                category_id=sal_id,
+                kind="RECURRING_INCOME",
+                frequency="MONTHLY",
+                day_of_month=30,
+                start_date="2026-11-01",
+                auto_create_transaction=True,
+            ),
+            db=self.db,
+        )
+
+        ov_nov = crud.get_dashboard_overview(self.db, target_month="2026-11")
+        self.assertEqual(round(ov_nov.month_income, 2), 3731.52)
+        self.assertEqual(ov_nov.pending_recurring_income, 0.0)
+        self.assertEqual(round(ov_nov.safe_to_spend, 2), 3731.52)
+
+        nov_txs = crud.get_transactions(self.db, month="2026-11")
+        self.assertEqual(len(nov_txs), 2)
+        refreshed_adv = crud.get_transaction(self.db, tx_adv_nov.id)
+        refreshed_sal = crud.get_transaction(self.db, tx_sal_nov.id)
+        self.assertIsNone(refreshed_adv.recurring_id)
+        self.assertEqual(refreshed_sal.recurring_id, rec_sal.id)
+        self.assertEqual(refreshed_sal.recurring_period, "2026-11")
+
 
 if __name__ == "__main__":
     unittest.main()
