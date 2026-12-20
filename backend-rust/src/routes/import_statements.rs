@@ -177,7 +177,7 @@ async fn confirm_import(
                         (None, None)
                     };
 
-                    if let (Some(rid), Some(ref rperiod)) = (final_rec_id, &final_rec_period) {
+                    if let (Some(rid), Some(rperiod)) = (final_rec_id, &final_rec_period) {
                         remove_auto_generated_placeholder_for_period(&db_tx, rid, rperiod, None)?;
                     }
 
