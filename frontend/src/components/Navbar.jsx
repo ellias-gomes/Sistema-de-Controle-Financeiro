@@ -18,6 +18,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   CalendarClock,
+  Briefcase,
 } from 'lucide-react';
 
 export default function Navbar({
@@ -98,15 +99,22 @@ export default function Navbar({
       title: '04 · Patrimônio',
       items: [
         {
-          id: 'projections',
+          id: 'investments',
           code: '06',
+          label: 'Investimentos',
+          icon: Briefcase,
+          subtitle: 'Lançamentos manuais, alocação por classe e proventos acumulados',
+        },
+        {
+          id: 'projections',
+          code: '07',
           label: 'Projeção Inflacionária',
           icon: TrendingUp,
           subtitle: 'Poder de compra e evolução composta do custo de vida',
         },
         {
           id: 'emergency_fund',
-          code: '07',
+          code: '08',
           label: 'Reserva de Liquidez',
           icon: ShieldCheck,
           subtitle: 'Autonomia financeira em meses e metas de proteção patrimonial',

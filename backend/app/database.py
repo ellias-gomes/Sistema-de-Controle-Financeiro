@@ -79,6 +79,10 @@ def ensure_schema_migrations(target_engine=None):
         if "is_invoice" not in cat_existing_cols:
             conn.execute(text("ALTER TABLE categories ADD COLUMN is_invoice BOOLEAN DEFAULT 0"))
 
+        # Ensure `investments` table indexes exist
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_investments_date ON investments (date)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_investments_asset_class ON investments (asset_class)"))
+
     # Backfill normalized_description for existing transactions where it is NULL
     from .services.categorizer import clean_bank_description
     from .models import Transaction

@@ -8,6 +8,7 @@ import CategoriesView from './components/CategoriesView';
 import InflationModule from './components/InflationModule';
 import BudgetingView from './components/BudgetingView';
 import EmergencyFundCalculator from './components/EmergencyFundCalculator';
+import InvestmentsView from './components/InvestmentsView';
 import ImportStatementModal from './components/ImportStatementModal';
 import RecurrencesView from './components/RecurrencesView';
 import RecurringModal from './components/RecurringModal';
@@ -446,6 +447,8 @@ function AppContent() {
                   onRefreshNeeded={() => Promise.all([loadDashboardData(), loadTransactions()])}
                 />
               )}
+
+              {currentTab === 'investments' && <InvestmentsView />}
 
               {currentTab === 'projections' && <InflationModule />}
 

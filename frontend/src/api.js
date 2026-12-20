@@ -323,4 +323,40 @@ export const api = {
       method: 'DELETE',
     });
   },
+
+  // Investments (Lançamentos manuais de carteira)
+  getInvestments: (filters = {}) => {
+    const params = new URLSearchParams();
+    if (filters.asset_class) params.append('asset_class', filters.asset_class);
+    if (filters.operation_type) params.append('operation_type', filters.operation_type);
+    if (filters.institution) params.append('institution', filters.institution);
+    if (filters.month) params.append('month', filters.month);
+    if (filters.search) params.append('search', filters.search);
+    const qs = params.toString();
+    return request(`/investments/${qs ? '?' + qs : ''}`);
+  },
+
+  getInvestmentsSummary: () => {
+    return request('/investments/summary');
+  },
+
+  createInvestment: (data) => {
+    return request('/investments/', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  updateInvestment: (id, data) => {
+    return request(`/investments/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  },
+
+  deleteInvestment: (id) => {
+    return request(`/investments/${id}`, {
+      method: 'DELETE',
+    });
+  },
 };

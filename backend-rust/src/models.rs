@@ -856,3 +856,131 @@ pub struct ConfirmImportReq {
     #[serde(default, deserialize_with = "de_opt_i64")]
     pub deduct_from_invoice_id: Option<i64>,
 }
+
+// ==========================================
+// INVESTMENTS DTOs
+// ==========================================
+
+fn default_fixed_income() -> String {
+    "FIXED_INCOME".to_string()
+}
+
+fn default_buy() -> String {
+    "BUY".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Investment {
+    pub id: i64,
+    pub name: String,
+    pub ticker: Option<String>,
+    pub asset_class: String,
+    pub institution: Option<String>,
+    pub operation_type: String,
+    pub date: String,
+    pub quantity: Option<f64>,
+    pub unit_price: Option<f64>,
+    pub amount: f64,
+    pub current_value: Option<f64>,
+    pub indexer: Option<String>,
+    pub maturity_date: Option<String>,
+    pub notes: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvestmentClassAllocation {
+    pub asset_class: String,
+    pub invested: f64,
+    pub redeemed: f64,
+    pub dividends: f64,
+    pub net_invested: f64,
+    pub current_value: f64,
+    pub percentage: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvestmentInstitutionAllocation {
+    pub institution: String,
+    pub net_invested: f64,
+    pub current_value: f64,
+    pub dividends: f64,
+    pub percentage: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvestmentsSummary {
+    pub total_invested: f64,
+    pub total_redeemed: f64,
+    pub total_dividends: f64,
+    pub net_invested: f64,
+    pub current_portfolio_value: f64,
+    pub has_current_values: bool,
+    pub total_return_amount: f64,
+    pub total_return_pct: f64,
+    pub entries_count: usize,
+    pub classes_count: usize,
+    pub allocation_by_class: Vec<InvestmentClassAllocation>,
+    pub allocation_by_institution: Vec<InvestmentInstitutionAllocation>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InvestmentCreateReq {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_opt_str_nonempty")]
+    pub ticker: Option<String>,
+    #[serde(default = "default_fixed_income")]
+    pub asset_class: String,
+    #[serde(default, deserialize_with = "de_opt_str_nonempty")]
+    pub institution: Option<String>,
+    #[serde(default = "default_buy")]
+    pub operation_type: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub quantity: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub unit_price: Option<f64>,
+    #[serde(deserialize_with = "de_flex_f64")]
+    pub amount: f64,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub current_value: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_str_nonempty")]
+    pub indexer: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_str_nonempty")]
+    pub maturity_date: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_str_nonempty")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct InvestmentUpdateReq {
+    #[serde(default, deserialize_with = "de_patch_string")]
+    pub name: Patch<String>,
+    #[serde(default, deserialize_with = "de_patch_opt_string")]
+    pub ticker: Patch<String>,
+    #[serde(default, deserialize_with = "de_patch_string")]
+    pub asset_class: Patch<String>,
+    #[serde(default, deserialize_with = "de_patch_opt_string")]
+    pub institution: Patch<String>,
+    #[serde(default, deserialize_with = "de_patch_string")]
+    pub operation_type: Patch<String>,
+    #[serde(default, deserialize_with = "de_patch_string")]
+    pub date: Patch<String>,
+    #[serde(default, deserialize_with = "de_patch_f64")]
+    pub quantity: Patch<f64>,
+    #[serde(default, deserialize_with = "de_patch_f64")]
+    pub unit_price: Patch<f64>,
+    #[serde(default, deserialize_with = "de_patch_f64")]
+    pub amount: Patch<f64>,
+    #[serde(default, deserialize_with = "de_patch_f64")]
+    pub current_value: Patch<f64>,
+    #[serde(default, deserialize_with = "de_patch_opt_string")]
+    pub indexer: Patch<String>,
+    #[serde(default, deserialize_with = "de_patch_opt_string")]
+    pub maturity_date: Patch<String>,
+    #[serde(default, deserialize_with = "de_patch_opt_string")]
+    pub notes: Patch<String>,
+}

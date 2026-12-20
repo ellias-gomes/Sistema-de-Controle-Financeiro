@@ -10,6 +10,7 @@ from .routers import (
     budgets,
     categorization,
     recurrences,
+    investments,
 )
 from .seed import seed_database
 
@@ -59,6 +60,7 @@ def create_app() -> Flask:
     app.register_blueprint(budgets.bp)
     app.register_blueprint(categorization.bp)
     app.register_blueprint(recurrences.bp)
+    app.register_blueprint(investments.bp)
 
     @app.get("/api/health")
     def health_check():

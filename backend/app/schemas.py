@@ -115,6 +115,25 @@ def serialize_orm(obj: Any) -> Any:
             "created_at": _to_iso(obj.created_at),
             "updated_at": _to_iso(obj.updated_at),
         }
+    if cls_name == "Investment":
+        return {
+            "id": obj.id,
+            "name": obj.name,
+            "ticker": obj.ticker,
+            "asset_class": obj.asset_class,
+            "institution": obj.institution,
+            "operation_type": obj.operation_type,
+            "date": obj.date,
+            "quantity": float(obj.quantity) if obj.quantity is not None else None,
+            "unit_price": float(obj.unit_price) if obj.unit_price is not None else None,
+            "amount": float(obj.amount),
+            "current_value": float(obj.current_value) if obj.current_value is not None else None,
+            "indexer": obj.indexer,
+            "maturity_date": obj.maturity_date,
+            "notes": obj.notes,
+            "created_at": _to_iso(obj.created_at),
+            "updated_at": _to_iso(obj.updated_at),
+        }
     if cls_name == "RecurringItem":
         cat = getattr(obj, "category", None)
         return {

@@ -6,7 +6,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use rusqlite::{params, Connection, Row};
 
 use crate::error::AppResult;
-use crate::models::{CategorizationRule, Category, CategoryBudget, RecurringItemOut, Transaction};
+use crate::models::{
+    CategorizationRule, Category, CategoryBudget, Investment, RecurringItemOut, Transaction,
+};
 use crate::services::categorizer::clean_bank_description;
 use crate::services::recurrences::compute_equivalent_amounts;
 use crate::utils::{to_iso_timestamp, utc_now_db};
@@ -282,6 +284,28 @@ pub fn ensure_schema_migrations(conn: &Connection) -> AppResult<()> {
         );
         CREATE INDEX IF NOT EXISTS ix_transactions_id ON transactions (id);
         CREATE INDEX IF NOT EXISTS ix_transactions_date ON transactions (date);
+
+        CREATE TABLE IF NOT EXISTS investments (
+            id INTEGER NOT NULL PRIMARY KEY,
+            name VARCHAR(120) NOT NULL,
+            ticker VARCHAR(30),
+            asset_class VARCHAR(40) NOT NULL DEFAULT 'FIXED_INCOME',
+            institution VARCHAR(100),
+            operation_type VARCHAR(20) NOT NULL DEFAULT 'BUY',
+            date VARCHAR(10) NOT NULL,
+            quantity FLOAT,
+            unit_price FLOAT,
+            amount FLOAT NOT NULL,
+            current_value FLOAT,
+            indexer VARCHAR(60),
+            maturity_date VARCHAR(10),
+            notes TEXT,
+            created_at DATETIME,
+            updated_at DATETIME
+        );
+        CREATE INDEX IF NOT EXISTS ix_investments_id ON investments (id);
+        CREATE INDEX IF NOT EXISTS ix_investments_date ON investments (date);
+        CREATE INDEX IF NOT EXISTS ix_investments_asset_class ON investments (asset_class);
         ",
     )?;
 
@@ -644,4 +668,39 @@ pub fn map_budget(row: &Row<'_>) -> rusqlite::Result<CategoryBudget> {
         created_at: to_iso_timestamp(row.get(3)?),
         updated_at: to_iso_timestamp(row.get(4)?),
     })
+}
+
+pub const INVESTMENT_COLS: &str = "id, name, ticker, asset_class, institution, operation_type, date, quantity, unit_price, amount, current_value, indexer, maturity_date, notes, created_at, updated_at";
+
+pub fn map_investment(row: &Row<'_>) -> rusqlite::Result<Investment> {
+    Ok(Investment {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        ticker: row.get(2)?,
+        asset_class: row.get(3)?,
+        institution: row.get(4)?,
+        operation_type: row.get(5)?,
+        date: row.get(6)?,
+        quantity: row.get(7)?,
+        unit_price: row.get(8)?,
+        amount: row.get(9)?,
+        current_value: row.get(10)?,
+        indexer: row.get(11)?,
+        maturity_date: row.get(12)?,
+        notes: row.get(13)?,
+        created_at: to_iso_timestamp(row.get(14)?),
+        updated_at: to_iso_timestamp(row.get(15)?),
+    })
+}
+
+pub fn get_investment_by_id(conn: &Connection, id: i64) -> AppResult<Option<Investment>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {} FROM investments WHERE id = ?1",
+        INVESTMENT_COLS
+    ))?;
+    let mut rows = stmt.query_map(params![id], map_investment)?;
+    match rows.next() {
+        Some(r) => Ok(Some(r?)),
+        None => Ok(None),
+    }
 }

@@ -118,3 +118,24 @@ class Transaction(Base):
     recurring_id = Column(Integer, ForeignKey("recurring_items.id", ondelete="SET NULL"), nullable=True, index=True)
     recurring_period = Column(String(20), nullable=True)
     recurring_item = relationship("RecurringItem", back_populates="transactions")
+
+
+class Investment(Base):
+    __tablename__ = "investments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(120), nullable=False, index=True)
+    ticker = Column(String(30), nullable=True, index=True)
+    asset_class = Column(String(40), nullable=False, default="FIXED_INCOME", index=True)
+    institution = Column(String(100), nullable=True)
+    operation_type = Column(String(20), nullable=False, default="BUY")  # 'BUY', 'SELL', 'DIVIDEND'
+    date = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD
+    quantity = Column(Float, nullable=True)
+    unit_price = Column(Float, nullable=True)
+    amount = Column(Float, nullable=False)
+    current_value = Column(Float, nullable=True)
+    indexer = Column(String(60), nullable=True)
+    maturity_date = Column(String(10), nullable=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

@@ -3,6 +3,7 @@ pub mod categories;
 pub mod categorization;
 pub mod dashboard;
 pub mod import_statements;
+pub mod investments;
 pub mod projections;
 pub mod recurrences;
 pub mod transactions;
@@ -73,6 +74,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/budgets", budgets::router())
         .nest("/categorization", categorization::router())
         .nest("/recurrences", recurrences::router())
+        .nest("/investments", investments::router())
         .fallback(api_not_found);
 
     Router::new()

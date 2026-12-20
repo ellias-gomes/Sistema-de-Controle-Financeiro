@@ -749,6 +749,64 @@ class TestFinFlowV2Backend(unittest.TestCase):
         refreshed_rec3 = self.db.query(models.RecurringItem).filter(models.RecurringItem.id == rec.id).first()
         self.assertEqual(refreshed_rec3.amount, 220.0)
 
+    def test_13_investments_crud_and_summary(self):
+        from backend.app.routers.investments import get_investments_summary
+
+        inv_rf = models.Investment(
+            name="Tesouro Selic 2029",
+            ticker="SELIC29",
+            asset_class="FIXED_INCOME",
+            institution="Nubank",
+            operation_type="BUY",
+            date="2026-11-10",
+            amount=1000.0,
+            current_value=1080.0,
+            indexer="100% SELIC",
+        )
+        inv_fii = models.Investment(
+            name="CSHG Logística",
+            ticker="HGLG11",
+            asset_class="FIIS",
+            institution="XP",
+            operation_type="BUY",
+            date="2026-11-15",
+            quantity=10.0,
+            unit_price=160.0,
+            amount=1600.0,
+        )
+        inv_sell = models.Investment(
+            name="Tesouro Selic 2029",
+            ticker="SELIC29",
+            asset_class="FIXED_INCOME",
+            institution="Nubank",
+            operation_type="SELL",
+            date="2026-12-01",
+            amount=200.0,
+        )
+        inv_div = models.Investment(
+            name="CSHG Logística",
+            ticker="HGLG11",
+            asset_class="FIIS",
+            institution="XP",
+            operation_type="DIVIDEND",
+            date="2026-12-15",
+            amount=11.0,
+        )
+        self.db.add_all([inv_rf, inv_fii, inv_sell, inv_div])
+        self.db.commit()
+
+        summary = get_investments_summary(self.db)
+        self.assertEqual(summary["total_invested"], 2600.0)
+        self.assertEqual(summary["total_redeemed"], 200.0)
+        self.assertEqual(summary["total_dividends"], 11.0)
+        self.assertEqual(summary["net_invested"], 2400.0)
+        # current = (1080 + 1600) - 200 = 2480
+        self.assertEqual(summary["current_portfolio_value"], 2480.0)
+        self.assertTrue(summary["has_current_values"])
+        self.assertEqual(summary["total_return_amount"], 80.0)
+        self.assertEqual(summary["classes_count"], 2)
+        self.assertEqual(summary["entries_count"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

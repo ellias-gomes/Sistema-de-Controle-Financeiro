@@ -1923,3 +1923,139 @@ async fn test_16_recurring_amount_adapts_to_latest_real_transaction() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(updated_rec["amount"], 250.0);
 }
+
+#[tokio::test]
+async fn test_17_investments_crud_filters_and_summary() {
+    let (app, _) = test_app();
+
+    // Create BUY Fixed Income with current_value
+    let (st, rf) = send_json(
+        &app,
+        Method::POST,
+        "/api/investments/",
+        Some(json!({
+            "name": "Tesouro Selic 2029",
+            "ticker": "selic29",
+            "asset_class": "FIXED_INCOME",
+            "institution": "Nubank",
+            "operation_type": "BUY",
+            "date": "2026-11-10",
+            "amount": 1000.0,
+            "current_value": 1080.0,
+            "indexer": "100% SELIC"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(rf["ticker"], "SELIC29");
+    let rf_id = rf["id"].as_i64().unwrap();
+
+    // Create BUY FII
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/investments/",
+        Some(json!({
+            "name": "CSHG Logística",
+            "ticker": "HGLG11",
+            "asset_class": "FIIS",
+            "institution": "XP",
+            "operation_type": "BUY",
+            "date": "2026-11-15",
+            "quantity": 10.0,
+            "unit_price": 160.0,
+            "amount": 1600.0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Create SELL & DIVIDEND
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/investments/",
+        Some(json!({
+            "name": "Tesouro Selic 2029",
+            "ticker": "SELIC29",
+            "asset_class": "FIXED_INCOME",
+            "institution": "Nubank",
+            "operation_type": "SELL",
+            "date": "2026-12-01",
+            "amount": 200.0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/investments/",
+        Some(json!({
+            "name": "CSHG Logística",
+            "ticker": "HGLG11",
+            "asset_class": "FIIS",
+            "institution": "XP",
+            "operation_type": "DIVIDEND",
+            "date": "2026-12-15",
+            "amount": 11.0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Summary check
+    let (st, sum) = send_json(&app, Method::GET, "/api/investments/summary", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sum["total_invested"], 2600.0);
+    assert_eq!(sum["total_redeemed"], 200.0);
+    assert_eq!(sum["total_dividends"], 11.0);
+    assert_eq!(sum["net_invested"], 2400.0);
+    assert_eq!(sum["current_portfolio_value"], 2480.0);
+    assert_eq!(sum["has_current_values"], true);
+    assert_eq!(sum["total_return_amount"], 80.0);
+    assert_eq!(sum["classes_count"], 2);
+    assert_eq!(sum["entries_count"], 4);
+
+    // Filter check
+    let (st, filtered) = send_json(
+        &app,
+        Method::GET,
+        "/api/investments/?asset_class=FIIS&operation_type=BUY",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+
+    // Update current_value
+    let (st, updated) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/investments/{}", rf_id),
+        Some(json!({ "current_value": 1100.0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated["current_value"], 1100.0);
+
+    // Delete & verify
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/investments/{}", rf_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/investments/{}", rf_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
