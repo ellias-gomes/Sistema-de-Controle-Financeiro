@@ -363,8 +363,10 @@ async fn update_recurrence(
                 ],
             )?;
 
-            get_recurring_by_id(conn, rec_id)?
-                .ok_or_else(|| AppError::not_found("Recorrência não encontrada."))
+            let item = get_recurring_by_id(conn, rec_id)?
+                .ok_or_else(|| AppError::not_found("Recorrência não encontrada."))?;
+            reconcile_unlinked_transactions_for_item(conn, &item, None)?;
+            Ok(item)
         })
         .await?;
 

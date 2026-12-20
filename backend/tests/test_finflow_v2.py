@@ -482,6 +482,71 @@ class TestFinFlowV2Backend(unittest.TestCase):
         self.assertEqual(overview_feb.pending_recurring_income, 0.0)
         self.assertEqual(overview_feb.safe_to_spend, 5000.0)
 
+    def test_09_auto_generated_recurring_tx_replaced_by_real_ofx_without_double_counting(self):
+        sal_id = self.cat_map["Salário Mensal"]
+
+        # Create recurring salary on day 15 with auto_create_transaction=True
+        rec = create_recurrence(
+            schemas.RecurringItemCreate(
+                title="REMUNERACAO SALARIO",
+                description="REMUNERACAO SALARIO",
+                amount=1865.76,
+                type="INCOME",
+                sub_type="SALARY",
+                category_id=sal_id,
+                kind="RECURRING_INCOME",
+                frequency="MONTHLY",
+                day_of_month=15,
+                start_date="2026-11-01",
+                auto_create_transaction=True,
+            ),
+            db=self.db,
+        )
+
+        # Trigger auto-generation for 2026-11 (creates 2026-11-15 placeholder)
+        ov1 = crud.get_dashboard_overview(self.db, target_month="2026-11")
+        self.assertEqual(ov1.month_income, 1865.76)
+        self.assertEqual(ov1.pending_recurring_income, 0.0)
+
+        # Now parse an OFX/CSV statement with the real bank credit on Friday 13/11/2026
+        csv_nov = "Data;Descricao;Valor\n13/11/2026;REMUNERACAO SALARIO;1865,76\n"
+        parsed = process_statement_file(csv_nov.encode("utf-8"), "extrato.csv", self.db)
+        self.assertEqual(len(parsed), 1)
+        self.assertFalse(parsed[0]["is_duplicate"])
+        self.assertEqual(parsed[0]["recurring_id"], rec.id)
+        self.assertEqual(parsed[0]["recurring_period"], "2026-11")
+
+        # Also simulate an already-existing stale duplicate pair in DB (auto-created 15/11 + unlinked OFX 13/11)
+        ofx_tx = models.Transaction(
+            description="REMUNERACAO SALARIO",
+            normalized_description="remuneracao salario",
+            external_id="OFX-20261113-1",
+            amount=1865.76,
+            date="2026-11-13",
+            type="INCOME",
+            sub_type="SALARY",
+            category_id=sal_id,
+            payment_method="Outros",
+            notes="Importado de Extrato Conta Corrente.ofx",
+            categorization_source="SIMILARITY",
+            recurring_id=None,
+            recurring_period=None,
+        )
+        self.db.add(ofx_tx)
+        self.db.commit()
+
+        # Loading dashboard overview for 2026-11 must automatically replace the 15/11 placeholder with 13/11
+        ov2 = crud.get_dashboard_overview(self.db, target_month="2026-11")
+        self.assertEqual(ov2.month_income, 1865.76)
+        self.assertEqual(ov2.pending_recurring_income, 0.0)
+        self.assertEqual(ov2.safe_to_spend, 1865.76)
+
+        nov_txs = crud.get_transactions(self.db, month="2026-11")
+        self.assertEqual(len(nov_txs), 1)
+        self.assertEqual(nov_txs[0].date, "2026-11-13")
+        self.assertEqual(nov_txs[0].recurring_id, rec.id)
+        self.assertEqual(nov_txs[0].recurring_period, "2026-11")
+
 
 if __name__ == "__main__":
     unittest.main()

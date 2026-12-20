@@ -2,6 +2,7 @@ from flask import Blueprint, jsonify, request
 from .. import schemas, crud
 from ..database import db_session
 from ..schemas import serialize_orm
+from ..services.recurrences import cleanup_auto_generated_duplicates
 
 bp = Blueprint("transactions", __name__, url_prefix="/api/transactions")
 
@@ -41,6 +42,7 @@ def list_transactions():
         offset = 0
 
     with db_session() as db:
+        cleanup_auto_generated_duplicates(db, target_month=month)
         items = crud.get_transactions(
             db=db,
             month=month,

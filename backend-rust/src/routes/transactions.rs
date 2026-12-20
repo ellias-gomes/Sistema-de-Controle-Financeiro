@@ -17,7 +17,10 @@ use crate::models::{BulkDeleteReq, Transaction, TransactionCreateReq, Transactio
 use crate::routes::{parse_json, parse_json_or_default, AppState};
 use crate::serde_helpers::Patch;
 use crate::services::categorizer::{clean_bank_description, learn_or_update_rule};
-use crate::services::recurrences::find_matching_unpaid_occurrence;
+use crate::services::recurrences::{
+    cleanup_auto_generated_duplicates, find_matching_unpaid_occurrence,
+    remove_auto_generated_placeholder_for_period,
+};
 use crate::utils::{is_valid_date_format, parse_bool_query, round2, truncate_chars, utc_now_db};
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +87,7 @@ async fn list_transactions(
 
     let items = state
         .run_db(move |conn| {
+            cleanup_auto_generated_duplicates(conn, month.as_deref())?;
             let cat_map = load_category_map(conn)?;
             let mut sql = format!("SELECT {} FROM transactions WHERE 1=1", TX_COLS);
             let mut bind_params: Vec<SqlValue> = Vec::new();
@@ -350,6 +354,10 @@ async fn create_transaction(
             } else {
                 (None, None)
             };
+
+            if let (Some(rid), Some(ref rperiod)) = (final_rec_id, &final_rec_period) {
+                remove_auto_generated_placeholder_for_period(&db_tx, rid, rperiod, None)?;
+            }
 
             let norm_desc = clean_bank_description(&desc_clean);
             let now = utc_now_db();

@@ -51,6 +51,10 @@ pub fn get_dashboard_overview(
     let (prev_y, prev_m) = add_months(ref_year, ref_month, -1);
     let prev_month_str = format!("{:04}-{:02}", prev_y, prev_m);
 
+    // 0. Reconcile recurrences first so auto-created entries or deduplicated placeholders
+    //    are reflected immediately in balance, income, expense, and safe-to-spend totals.
+    let rec_summary = get_recurrences_month_summary(conn, &target_month)?;
+
     let cat_map = load_category_map(conn)?;
 
     // 1. All-time balance in a single SQL aggregation
@@ -174,7 +178,6 @@ pub fn get_dashboard_overview(
     };
 
     // 4b. Recurring Forecast & Safe-to-Spend
-    let rec_summary = get_recurrences_month_summary(conn, &target_month)?;
     let pending_rec_exp = rec_summary.pending_expenses;
     let pending_rec_inc = rec_summary.pending_income;
     let committed_rec_total = rec_summary.total_fixed_expenses;

@@ -9,6 +9,7 @@ from .services.recurrences import (
     get_recurrences_month_summary,
     compute_equivalent_amounts,
     find_matching_unpaid_occurrence,
+    remove_auto_generated_placeholder_for_period,
 )
 
 
@@ -167,6 +168,9 @@ def create_transaction(db: Session, tx: schemas.TransactionCreate):
         if matched_rec:
             recurring_id, recurring_period = matched_rec
 
+    if recurring_id is not None and recurring_period:
+        remove_auto_generated_placeholder_for_period(db, recurring_id, recurring_period)
+
     db_tx = models.Transaction(
         description=desc_clean,
         normalized_description=clean_bank_description(desc_clean),
@@ -261,6 +265,10 @@ def get_dashboard_overview(db: Session, target_month: Optional[str] = None) -> s
 
     prev_month_str = (ref_date - relativedelta(months=1)).strftime("%Y-%m")
 
+    # 0. Reconcile recurrences first so auto-created entries or deduplicated placeholders
+    #    are reflected immediately in balance, income, expense, and safe-to-spend totals.
+    rec_summary = get_recurrences_month_summary(db, target_month)
+
     # 1. Total Balance all time
     all_income = db.query(func.coalesce(func.sum(models.Transaction.amount), 0.0))\
         .filter(models.Transaction.type == "INCOME").scalar()
@@ -313,7 +321,6 @@ def get_dashboard_overview(db: Session, target_month: Optional[str] = None) -> s
     savings_rate = round((month_net / month_income * 100), 1) if month_income > 0 else 0.0
 
     # 4b. Recurring Forecast & Safe-to-Spend
-    rec_summary = get_recurrences_month_summary(db, target_month)
     pending_rec_exp = rec_summary["pending_expenses"]
     pending_rec_inc = rec_summary["pending_income"]
     committed_rec_total = rec_summary["total_fixed_expenses"]

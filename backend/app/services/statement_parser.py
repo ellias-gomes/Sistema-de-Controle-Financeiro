@@ -14,7 +14,11 @@ from .categorizer import (
     assign_similarity_clusters,
     KEYWORD_MAPPINGS,
 )
-from .recurrences import get_month_occurrences, match_statement_tx_to_recurring
+from .recurrences import (
+    get_month_occurrences,
+    is_auto_generated_recurring_tx,
+    match_statement_tx_to_recurring,
+)
 from .xlsx_parser import is_xlsx_bytes, parse_xlsx_content
 
 
@@ -353,12 +357,27 @@ def process_statement_file(
     existing_txs = db.query(Transaction).all()
 
     # Load active recurring items & occurrences per distinct month in the statement
+    # (allow_auto_create=False so parsing a statement never auto-inserts phantom transactions)
     statement_months = sorted({r["date"][:7] for r in raw_txs if r.get("date") and len(r["date"]) >= 7})
     recurring_items = db.query(RecurringItem).filter(RecurringItem.is_active == True).all()
     recurring_by_id = {r.id: r for r in recurring_items}
-    occurrences_by_month: Dict[str, List[Dict[str, Any]]] = {
-        m: get_month_occurrences(db, m) for m in statement_months
-    }
+    existing_tx_by_id = {t.id: t for t in existing_txs}
+    auto_placeholder_tx_ids = {t.id for t in existing_txs if is_auto_generated_recurring_tx(t)}
+    non_placeholder_existing_txs = [t for t in existing_txs if t.id not in auto_placeholder_tx_ids]
+
+    occurrences_by_month: Dict[str, List[Dict[str, Any]]] = {}
+    for m in statement_months:
+        occs = get_month_occurrences(db, m, include_paused=False, allow_auto_create=False)
+        # Allow real bank statement entries to reconcile and replace auto-generated placeholders
+        matchable_occs = []
+        for o in occs:
+            if o["status"] == "PAID" and o.get("transaction_id") in auto_placeholder_tx_ids:
+                occ_copy = dict(o)
+                occ_copy["status"] = "UPCOMING"
+                matchable_occs.append(occ_copy)
+            else:
+                matchable_occs.append(o)
+        occurrences_by_month[m] = matchable_occs
     used_occurrence_keys = set()
 
     processed = []
@@ -396,8 +415,9 @@ def process_statement_file(
             pred["confidence"] = 1.0
             pred["reason"] = f"Conciliado com recorrência: {matched_rec['title']}"
 
-        # 3. Accurate duplicate detection
-        is_dup = is_duplicate_transaction(item, clean_desc, existing_txs)
+        # 3. Accurate duplicate detection (ignore auto-generated recurring placeholders
+        #    so real bank entries can cleanly replace them on import)
+        is_dup = is_duplicate_transaction(item, clean_desc, non_placeholder_existing_txs)
 
         processed.append({
             "id": item["fitid"],

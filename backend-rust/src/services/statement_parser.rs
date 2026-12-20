@@ -15,7 +15,10 @@ use crate::services::categorizer::{
     assign_similarity_clusters, clean_bank_description, compute_similarity, normalize_text,
     CategorizationEngine,
 };
-use crate::services::recurrences::{get_month_occurrences, match_statement_tx_to_recurring};
+use crate::services::recurrences::{
+    get_month_occurrences_with_options, is_auto_generated_recurring_tx,
+    match_statement_tx_to_recurring,
+};
 use crate::services::xlsx_parser::{is_xlsx_bytes, parse_xlsx_content};
 use crate::utils::round2;
 
@@ -487,9 +490,29 @@ pub fn process_statement_file(
         }
     }
 
+    let auto_placeholder_tx_ids: HashSet<i64> = existing_txs
+        .iter()
+        .filter(|t| is_auto_generated_recurring_tx(t))
+        .map(|t| t.id)
+        .collect();
+    let non_placeholder_existing_txs: Vec<Transaction> = existing_txs
+        .iter()
+        .filter(|t| !auto_placeholder_tx_ids.contains(&t.id))
+        .cloned()
+        .collect();
+
     let mut occurrences_by_month: HashMap<String, Vec<RecurringOccurrenceOut>> = HashMap::new();
     for m in &statement_months {
-        occurrences_by_month.insert(m.clone(), get_month_occurrences(conn, m, false)?);
+        let mut occs = get_month_occurrences_with_options(conn, m, false, false)?;
+        for o in &mut occs {
+            if o.status == "PAID"
+                && o.transaction_id
+                    .is_some_and(|tid| auto_placeholder_tx_ids.contains(&tid))
+            {
+                o.status = "UPCOMING".to_string();
+            }
+        }
+        occurrences_by_month.insert(m.clone(), occs);
     }
 
     let mut used_occurrence_keys: HashSet<(i64, String)> = HashSet::new();
@@ -535,7 +558,7 @@ pub fn process_statement_file(
             pred.reason = format!("Conciliado com recorrência: {}", rec.title);
         }
 
-        let is_dup = is_duplicate_transaction(item, &clean_desc, &existing_txs);
+        let is_dup = is_duplicate_transaction(item, &clean_desc, &non_placeholder_existing_txs);
 
         let sub_type = if let Some(ref rec) = matched_rec {
             rec.sub_type.clone()

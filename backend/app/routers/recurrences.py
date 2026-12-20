@@ -247,6 +247,8 @@ def update_recurrence_route(rec_id: int):
             setattr(item, k, v)
 
         item.updated_at = datetime.utcnow()
+        db.flush()
+        reconcile_unlinked_transactions_for_item(db, item, source_transaction_id=None)
         db.commit()
         db.refresh(item)
         return jsonify(serialize_orm(_enrich_item_out(item)))

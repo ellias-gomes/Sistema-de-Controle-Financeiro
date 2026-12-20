@@ -1480,3 +1480,100 @@ async fn test_12_convert_income_transaction_to_recurring_does_not_double_count()
     assert_eq!(overview_feb["pending_recurring_income"], 0.0);
     assert_eq!(overview_feb["safe_to_spend"], 5000.0);
 }
+
+#[tokio::test]
+async fn test_13_auto_generated_recurring_tx_replaced_by_real_ofx_without_double_counting() {
+    let (app, pool) = test_app();
+    let sal_id = get_cat_id(&app, "Salário Mensal").await;
+
+    // 1. Create recurring salary on day 15 with auto_create_transaction = true
+    let (st, rec) = send_json(
+        &app,
+        Method::POST,
+        "/api/recurrences/",
+        Some(json!({
+            "title": "REMUNERACAO SALARIO",
+            "description": "REMUNERACAO SALARIO",
+            "amount": 1865.76,
+            "type": "INCOME",
+            "sub_type": "SALARY",
+            "category_id": sal_id,
+            "kind": "RECURRING_INCOME",
+            "frequency": "MONTHLY",
+            "day_of_month": 15,
+            "start_date": "2026-11-01",
+            "auto_create_transaction": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rec_id = rec["id"].as_i64().unwrap();
+
+    // 2. Dashboard overview triggers auto-generation of 2026-11-15 placeholder
+    let (st, ov1) = send_json(
+        &app,
+        Method::GET,
+        "/api/dashboard/overview?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov1["month_income"], 1865.76);
+    assert_eq!(ov1["pending_recurring_income"], 0.0);
+
+    // 3. Parsing an OFX/CSV statement with real credit on 13/11/2026 reconciles & is not blocked as duplicate
+    {
+        let conn = pool.get().unwrap();
+        let csv_nov = "Data;Descricao;Valor\n13/11/2026;REMUNERACAO SALARIO;1865,76\n";
+        let parsed = process_statement_file(csv_nov.as_bytes(), "extrato.csv", &conn).unwrap();
+        assert_eq!(parsed.transactions.len(), 1);
+        assert!(!parsed.transactions[0].is_duplicate);
+        assert_eq!(parsed.transactions[0].recurring_id, Some(rec_id));
+        assert_eq!(
+            parsed.transactions[0].recurring_period.as_deref(),
+            Some("2026-11")
+        );
+    }
+
+    // 4. Simulate already-existing stale duplicate pair in DB (auto-created 15/11 + unlinked OFX 13/11)
+    {
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO transactions
+             (description, normalized_description, external_id, amount, date, type, sub_type,
+              category_id, payment_method, notes, categorization_source, recurring_id, recurring_period)
+             VALUES ('REMUNERACAO SALARIO', 'remuneracao salario', 'OFX-20261113-1', 1865.76,
+                     '2026-11-13', 'INCOME', 'SALARY', ?1, 'Outros',
+                     'Importado de Extrato Conta Corrente.ofx', 'SIMILARITY', NULL, NULL)",
+            rusqlite::params![sal_id],
+        )
+        .unwrap();
+    }
+
+    // 5. Loading dashboard overview for 2026-11 replaces the 15/11 auto-generated placeholder with 13/11
+    let (st, ov2) = send_json(
+        &app,
+        Method::GET,
+        "/api/dashboard/overview?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ov2["month_income"], 1865.76);
+    assert_eq!(ov2["pending_recurring_income"], 0.0);
+    assert_eq!(ov2["safe_to_spend"], 1865.76);
+
+    let (st, nov_txs) = send_json(
+        &app,
+        Method::GET,
+        "/api/transactions/?month=2026-11",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let arr = nov_txs.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["date"], "2026-11-13");
+    assert_eq!(arr[0]["recurring_id"], rec_id);
+    assert_eq!(arr[0]["recurring_period"], "2026-11");
+}

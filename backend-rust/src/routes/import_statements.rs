@@ -11,6 +11,9 @@ use crate::error::{AppError, AppResult};
 use crate::models::ConfirmImportReq;
 use crate::routes::{parse_json_or_default, AppState};
 use crate::services::categorizer::{clean_bank_description, learn_or_update_rule};
+use crate::services::recurrences::{
+    find_matching_unpaid_occurrence, remove_auto_generated_placeholder_for_period,
+};
 use crate::services::statement_parser::process_statement_file;
 use crate::utils::{round2, utc_now_db};
 
@@ -158,6 +161,26 @@ async fn confirm_import(
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "Importado via Extrato Bancário".to_string());
 
+                    let (final_rec_id, final_rec_period) = if item.recurring_id.is_some() {
+                        (item.recurring_id, item.recurring_period)
+                    } else if !date_str.is_empty()
+                        && let Some((rid, rperiod)) = find_matching_unpaid_occurrence(
+                            &db_tx,
+                            &date_str,
+                            &description,
+                            amount,
+                            &tx_type,
+                        )?
+                    {
+                        (Some(rid), Some(rperiod))
+                    } else {
+                        (None, None)
+                    };
+
+                    if let (Some(rid), Some(ref rperiod)) = (final_rec_id, &final_rec_period) {
+                        remove_auto_generated_placeholder_for_period(&db_tx, rid, rperiod, None)?;
+                    }
+
                     stmt.execute(params![
                         date_str,
                         description,
@@ -171,8 +194,8 @@ async fn confirm_import(
                         notes,
                         cat_source,
                         item.categorization_confidence,
-                        item.recurring_id,
-                        item.recurring_period,
+                        final_rec_id,
+                        final_rec_period,
                         now
                     ])?;
 
@@ -180,7 +203,7 @@ async fn confirm_import(
                     if tx_type == "EXPENSE" && amount > 0.0 {
                         total_expense_imported = round2(total_expense_imported + amount);
                     }
-                    if item.recurring_id.is_some() {
+                    if final_rec_id.is_some() {
                         reconciled += 1;
                     }
 

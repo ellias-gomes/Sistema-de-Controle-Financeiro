@@ -3,6 +3,10 @@ from ..database import db_session
 from ..models import Transaction
 from ..services.statement_parser import process_statement_file
 from ..services.categorizer import clean_bank_description, learn_or_update_rule
+from ..services.recurrences import (
+    find_matching_unpaid_occurrence,
+    remove_auto_generated_placeholder_for_period,
+)
 
 bp = Blueprint("import_statements", __name__, url_prefix="/api/import")
 
@@ -84,12 +88,28 @@ def confirm_import():
                 category_id = int(category_id) if category_id not in (None, "") else None
                 recurring_id = item.get("recurring_id")
                 recurring_id = int(recurring_id) if recurring_id not in (None, "") else None
+                recurring_period = item.get("recurring_period") or None
                 cat_source = item.get("categorization_source") or "IMPORT"
                 amount = round(float(item.get("amount") or 0), 2)
+                date_str = str(item.get("date") or "")
+
+                if recurring_id is None and date_str:
+                    matched_rec = find_matching_unpaid_occurrence(
+                        db,
+                        tx_date=date_str,
+                        tx_desc=description,
+                        tx_amount=amount,
+                        tx_type=tx_type,
+                    )
+                    if matched_rec:
+                        recurring_id, recurring_period = matched_rec
+
+                if recurring_id is not None and recurring_period:
+                    remove_auto_generated_placeholder_for_period(db, recurring_id, recurring_period)
 
                 clean_desc = clean_bank_description(description)
                 tx = Transaction(
-                    date=str(item.get("date") or ""),
+                    date=date_str,
                     description=description,
                     normalized_description=clean_desc,
                     external_id=item.get("external_id"),
@@ -102,7 +122,7 @@ def confirm_import():
                     categorization_source=cat_source,
                     categorization_confidence=item.get("categorization_confidence"),
                     recurring_id=recurring_id,
-                    recurring_period=item.get("recurring_period"),
+                    recurring_period=recurring_period,
                 )
                 db.add(tx)
                 created_count += 1
